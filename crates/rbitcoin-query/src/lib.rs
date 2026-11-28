@@ -120,6 +120,21 @@ fn note_spill_file_read() {
         }
     });
 }
+
+/// One-shot hook in [`Query::take_disconnect`] after it reads the disconnect
+/// record, on this thread. Tests note another disconnect in that window.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_take_disconnect_hook_for_test(hook: Option<fn(&Query)>) {
+    TAKE_DISCONNECT_HOOK.with(|slot| slot.set(hook));
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static TAKE_DISCONNECT_HOOK: std::cell::Cell<Option<fn(&Query)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub use rbitcoin_consensus::{
     block_wire_len_from_pres, decode_block_precomputes, pres_for_tip, IdMap, OutPointHasher,
     OutPointSet, TxConnectPrecompute, TxPrecompute, TxScriptPrecompute, TxidHasher, TxidMap,
@@ -744,10 +759,11 @@ pub struct Query {
     /// Max fk `head_insert_many` has published (0 = never). Load polls this
     /// with the fence to prune in-flight **after** bind.
     pub head_drain_fk: AtomicU64,
-    /// Disconnect height (valid when [`Self::disconnect_gen`] > 0).
-    pub disconnect_height: AtomicU32,
-    /// Bumped on each [`Self::disconnect_tip`]. Load drops in-flight layers.
-    pub disconnect_gen: AtomicU64,
+    /// Disconnect generation (high 32 bits, bumped on each
+    /// [`Self::disconnect_tip`]) and that disconnect's height (low 32 bits).
+    /// One word, so a reader never pairs a generation with the next height.
+    /// Load drops in-flight layers.
+    pub disconnect: AtomicU64,
     /// Confirmed tip hash published by the write that advanced `confirmed[]`.
     /// The IBD orchestration loop loads this instead of reading the header store.
     pub published_tip: arc_swap::ArcSwapOption<PublishedTip>,
@@ -1121,8 +1137,7 @@ impl Query {
             #[cfg(debug_assertions)]
             thin_tweak_body_bytes: AtomicU64::new(0),
             head_drain_fk: AtomicU64::new(head_drained),
-            disconnect_height: AtomicU32::new(0),
-            disconnect_gen: AtomicU64::new(0),
+            disconnect: AtomicU64::new(0),
             published_tip: arc_swap::ArcSwapOption::empty(),
             sh_runs_published: AtomicUsize::new(0),
             owned_sizes_published: arc_swap::ArcSwap::from_pointee(ProcessOwnedSizes::default()),
@@ -2105,9 +2120,12 @@ impl Query {
 
     /// Record a tip shrink so load can drop in-flight layers for that height.
     pub fn note_disconnect_height(&self, height: u32) {
-        self.disconnect_height
-            .store(height, AtomicOrdering::Release);
-        self.disconnect_gen.fetch_add(1, AtomicOrdering::Release);
+        let _ =
+            self.disconnect
+                .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                    let gen = ((cur >> 32) as u32).wrapping_add(1);
+                    Some((u64::from(gen) << 32) | u64::from(height))
+                });
         let rewind = if height == 0 {
             None
         } else {
@@ -2121,13 +2139,19 @@ impl Query {
     }
 
     /// If `seen_gen` is stale, update it and return the disconnect height.
+    /// Several disconnects since the last call return the latest height.
     pub fn take_disconnect(&self, seen_gen: &mut u64) -> Option<u32> {
-        let g = self.disconnect_gen.load(AtomicOrdering::Acquire);
-        if g <= *seen_gen {
+        let word = self.disconnect.load(AtomicOrdering::Acquire);
+        #[cfg(debug_assertions)]
+        if let Some(hook) = TAKE_DISCONNECT_HOOK.with(std::cell::Cell::take) {
+            hook(self);
+        }
+        let g = word >> 32;
+        if g == *seen_gen {
             return None;
         }
         *seen_gen = g;
-        Some(self.disconnect_height.load(AtomicOrdering::Acquire))
+        Some(word as u32)
     }
 
     /// Every load pack: GC header plans and milestone hashes to the store tip.
