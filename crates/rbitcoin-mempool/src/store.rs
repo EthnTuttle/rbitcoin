@@ -636,7 +636,9 @@ impl Mempool {
             let rec = slot_rec(&self.slots, off);
             let body_off = le_u64!(rec, 4);
             let body_len = le_u32!(rec, 12) as usize;
-            if body_off as usize + body_len > logical || body_len < V1_BODY_PREFIX {
+            if live_slot_past_body(body_off, body_len as u64, logical as u64)
+                || body_len < V1_BODY_PREFIX
+            {
                 return Err(MempoolError::Corrupt("legacy live slot body range"));
             }
             let rec = &self.body[body_off as usize..body_off as usize + body_len];

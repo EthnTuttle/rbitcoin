@@ -147,17 +147,19 @@ fn encode_tail(script: bool, witness: bool) -> Vec<u8> {
     encode_packed_live(&tx, &txid, &wtxid, 1, 400, Some(1), 1_700_000_000, &[]).unwrap()
 }
 
-/// Input and output counts past 100_000. A live mempool tx cannot be that
-/// large. Opening a torn `tx.body` hits this decoder and must not allocate.
+/// An input or output count is checked against the bytes left before it
+/// sizes a buffer. An input takes at least 34 bytes (flags, prev txid, vout)
+/// and an output at least one. Opening a torn `tx.body` hits this decoder.
 #[test]
-fn packed_live_rejects_only_past_the_count_cap() {
+fn packed_live_counts_must_fit_the_bytes_left() {
     let tx = sample_tx(false);
     let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
     let seed = encode_packed_live(&tx, &txid, &wtxid, 1, 400, Some(1), 1_700_000_000, &[]).unwrap();
-    let with_counts = |n_in: u64, n_out: u64| {
+    let with_counts = |n_in: u64, n_out: u64, left: usize| {
         let mut buf = seed[..104].to_vec();
         write_compact_size(&mut buf, n_in);
         write_compact_size(&mut buf, n_out);
+        buf.resize(buf.len() + left, 0);
         buf
     };
     let counts = |buf: &[u8]| {
@@ -166,10 +168,10 @@ fn packed_live_rejects_only_past_the_count_cap() {
             Err(MempoolError::Corrupt("packed live counts"))
         )
     };
-    assert!(counts(&with_counts(100_001, 0)));
-    assert!(counts(&with_counts(0, 100_001)));
-    assert!(!counts(&with_counts(100_000, 0)));
-    assert!(!counts(&with_counts(0, 100_000)));
+    assert!(counts(&with_counts(1, 0, 33)));
+    assert!(!counts(&with_counts(1, 0, 34)));
+    assert!(counts(&with_counts(0, 1, 0)));
+    assert!(!counts(&with_counts(0, 1, 1)));
 }
 
 #[test]

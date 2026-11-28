@@ -156,11 +156,11 @@ pub fn decode_packed(
     off += n;
     let (n_out, n) = read_compact_size(&buf[off..])?;
     off += n;
-    if n_in > 100_000 || n_out > 100_000 {
-        return Err(MempoolError::Corrupt("packed live counts"));
-    }
-    let mut input = Vec::with_capacity(n_in as usize);
-    let mut vins = Vec::with_capacity(n_in as usize);
+    let left = buf.len() - off;
+    let n_in = count_fits(n_in, left, MIN_VIN_LEN, "packed live counts")?;
+    let n_out = count_fits(n_out, left, 1, "packed live counts")?;
+    let mut input = Vec::with_capacity(n_in);
+    let mut vins = Vec::with_capacity(n_in);
     for _ in 0..n_in {
         let (txin, aux, n) = decode_vin(&buf[off..])?;
         off += n;
@@ -287,7 +287,8 @@ pub fn decode_vin(buf: &[u8]) -> Result<(TxIn, VinAux, usize), MempoolError> {
     } else {
         let (n_items, n) = read_compact_size(&buf[off..])?;
         off += n;
-        let mut items = Vec::with_capacity(n_items as usize);
+        let n_items = count_fits(n_items, buf.len() - off, 1, "packed witness count")?;
+        let mut items = Vec::with_capacity(n_items);
         for _ in 0..n_items {
             let (len, n) = read_compact_size(&buf[off..])?;
             off += n;
@@ -328,6 +329,23 @@ pub fn decode_vin(buf: &[u8]) -> Result<(TxIn, VinAux, usize), MempoolError> {
         create_fk,
     };
     Ok((txin, aux, off))
+}
+
+/// Fewest bytes a packed vin takes: flags, prev txid and a one-byte vout.
+const MIN_VIN_LEN: usize = 1 + 32 + 1;
+
+/// Check a count read from disk against the `left` bytes that must hold it,
+/// at least `min_len` each, before it sizes a buffer.
+fn count_fits(
+    n: u64,
+    left: usize,
+    min_len: usize,
+    what: &'static str,
+) -> Result<usize, MempoolError> {
+    match usize::try_from(n) {
+        Ok(n) if n <= left / min_len => Ok(n),
+        _ => Err(MempoolError::Corrupt(what)),
+    }
 }
 
 #[doc(hidden)]
