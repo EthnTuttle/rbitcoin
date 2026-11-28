@@ -454,7 +454,7 @@ fn open_or_create_discards_legacy_files() {
     assert!(SpTweaksTable::legacy_files_present(&dir));
     let t = SpTweaksTable::open_or_create(&dir, Height(0)).unwrap();
     assert!(!SpTweaksTable::legacy_files_present(&dir));
-    assert!(SpTweaksTable::files_present(&dir));
+    assert!(SpTweaksTable::files_present(&dir).unwrap());
     t.put_block(Height(0), &[None]).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -731,12 +731,37 @@ fn a_failed_first_create_is_retried_by_open_or_create() {
     fs::create_dir_all(dirs.body_path(0)).unwrap();
     assert!(SpTweaksTable::create(&dir, Height(5)).is_err());
     assert!(
-        !SpTweaksTable::files_present(&dir),
+        !SpTweaksTable::files_present(&dir).unwrap(),
         "a failed create left meta"
     );
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).expect("the retried create");
     t.put_block(Height(5), &[None]).unwrap();
     drop(t);
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    assert_eq!(t.next_height(), Height(6));
+}
+
+/// A `meta` that cannot be stat'd is not a missing `meta`. Open refuses and
+/// keeps both directories; with `meta` readable again the index opens whole.
+#[cfg(unix)]
+#[test]
+fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    t.put_block(Height(5), &[None]).unwrap();
+    drop(t);
+    let meta = SpTweaksTable::meta_path(&dir);
+    let aside = dir.join("meta.aside");
+    fs::rename(&meta, &aside).unwrap();
+    // A link to itself: every stat of `meta` fails with ELOOP.
+    std::os::unix::fs::symlink(&meta, &meta).unwrap();
+    match SpTweaksTable::open_or_create(&dir, Height(5)) {
+        Err(StoreError::Io { path, .. }) => assert_eq!(path, meta),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("open_or_create replaced an index it could not stat"),
+    }
+    fs::remove_file(&meta).unwrap();
+    fs::rename(&aside, &meta).unwrap();
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
     assert_eq!(t.next_height(), Height(6));
 }

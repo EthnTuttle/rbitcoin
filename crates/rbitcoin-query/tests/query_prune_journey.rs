@@ -647,7 +647,8 @@ fn cut_without_a_watermark_refuses_tweaks() {
     );
     assert!(!rbitcoin_store::SpTweaksTable::files_present(
         q.store().cold_files_dir()
-    ));
+    )
+    .unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }
 

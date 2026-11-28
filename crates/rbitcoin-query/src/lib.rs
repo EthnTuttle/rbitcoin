@@ -1037,19 +1037,18 @@ impl Query {
         }
         let store_path = store.path().to_path_buf();
         let index_dir = store.cold_files_dir().to_path_buf();
-        let (sp_tweaks, sptweaks_origin) = if SpTweaksTable::files_present(&index_dir) {
-            match SpTweaksTable::open(&index_dir) {
-                Ok(t) => {
-                    let origin = t.origin_height().0;
-                    (Some(t), origin)
-                }
-                Err(e) => {
-                    eprintln!("rbitcoin: sp_tweaks open failed ({e}); treating as empty");
-                    (None, 0)
-                }
+        let opened = SpTweaksTable::files_present(&index_dir)
+            .and_then(|on| on.then(|| SpTweaksTable::open(&index_dir)).transpose());
+        let (sp_tweaks, sptweaks_origin) = match opened {
+            Ok(Some(t)) => {
+                let origin = t.origin_height().0;
+                (Some(t), origin)
             }
-        } else {
-            (None, 0)
+            Ok(None) => (None, 0),
+            Err(e) => {
+                eprintln!("rbitcoin: sp_tweaks open failed ({e}); treating as empty");
+                (None, 0)
+            }
         };
         let (ph, prune_on) = Self::load_pruneheight(&store_path)?;
         let sealed_tip = connect::SealedTip::at_open(store.confirmed.tip_height());
@@ -1415,7 +1414,7 @@ impl Query {
         if on
             && !was_on
             && (self.sptweaks_enabled()
-                || rbitcoin_store::SpTweaksTable::files_present(self.store.cold_files_dir()))
+                || rbitcoin_store::SpTweaksTable::files_present(self.store.cold_files_dir())?)
         {
             self.refuse_adding_prune_with_tweaks(self.sptweaks_origin())?;
         }
