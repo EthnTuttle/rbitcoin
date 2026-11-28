@@ -408,6 +408,75 @@ pub struct StatusSnap {
     pub header_work_ok: bool,
     pub header_walk: bool,
     pub header_quiet: bool,
+    pub confirm_hold: Option<UnprovenHold>,
+}
+
+/// Confirm is sitting on the unproven-lead cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnprovenHold {
+    pub cap: u32,
+    pub matched: u32,
+    pub headers: u32,
+    pub work_pct: u32,
+}
+
+/// How often the status thread repeats the unproven-lead hold line.
+#[doc(hidden)]
+pub const UNPROVEN_HOLD_LOG: Duration = Duration::from_secs(30);
+
+/// Inputs for [`confirm_hold`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConfirmHoldView {
+    pub height_limit: Option<u32>,
+    pub matched: u32,
+    pub tip: u32,
+    pub headers: u32,
+    pub work: [u8; 32],
+    pub minimum_work: [u8; 32],
+}
+
+/// `Some` when confirm cannot pass `height_limit` and the header walk is taller.
+#[doc(hidden)]
+pub fn confirm_hold(view: &ConfirmHoldView) -> Option<UnprovenHold> {
+    let cap = view.height_limit?;
+    if view.tip < cap || view.headers <= view.tip {
+        return None;
+    }
+    Some(UnprovenHold {
+        cap,
+        matched: view.matched,
+        headers: view.headers,
+        work_pct: work_toward_minimum(&view.work, &view.minimum_work),
+    })
+}
+
+/// Walk work as a percent of minimum chain work. Under the floor this stays below 100.
+#[doc(hidden)]
+pub fn work_toward_minimum(work: &[u8; 32], minimum: &[u8; 32]) -> u32 {
+    if *minimum == [0; 32] || work >= minimum {
+        return 100;
+    }
+    let start = minimum.iter().position(|byte| *byte != 0).unwrap_or(0);
+    let denom = u64_window(minimum, start);
+    let numer = u64_window(work, start);
+    let pct = ((u128::from(numer) * 100) / u128::from(denom)) as u32;
+    pct.min(99)
+}
+
+fn u64_window(bytes: &[u8; 32], start: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = (32 - start).min(8);
+    buf[..n].copy_from_slice(&bytes[start..start + n]);
+    u64::from_be_bytes(buf)
+}
+
+#[doc(hidden)]
+pub fn format_unproven_hold(hold: &UnprovenHold) -> String {
+    format!(
+        "ibd: confirm waiting on the unproven lead cap={} matched={} headers={} work={}% of minimum",
+        hold.cap, hold.matched, hold.headers, hold.work_pct
+    )
 }
 
 /// Confirm-tip rate for the status line. Peer disconnects do not read it.
@@ -415,6 +484,7 @@ pub struct StatusClock {
     pub last_sample_tip: u32,
     pub last_sample_at: Instant,
     pub saw_quiet: bool,
+    pub hold_logged_at: Option<Instant>,
     pub rate: TipRateTracker,
 }
 
@@ -426,6 +496,7 @@ impl StatusClock {
             last_sample_tip: tip,
             last_sample_at: now,
             saw_quiet: false,
+            hold_logged_at: None,
             rate,
         }
     }
@@ -483,6 +554,7 @@ pub fn log_progress_tick(
         bq_soft_stop: rbitcoin_query::soft_confirm_window_n(eta_rate),
     });
     rbitcoin_log::info_bold!("{line}");
+    log_unproven_hold(clock, snap.confirm_hold.as_ref(), now);
     if !snap.header_origin || snap.header_quiet {
         if snap.header_quiet && !clock.saw_quiet {
             rbitcoin_log::info!(
@@ -503,6 +575,22 @@ pub fn log_progress_tick(
         snap.header_stored,
         snap.header_queue
     );
+}
+
+fn log_unproven_hold(clock: &mut StatusClock, hold: Option<&UnprovenHold>, now: Instant) {
+    let Some(hold) = hold else {
+        clock.hold_logged_at = None;
+        return;
+    };
+    let due = clock
+        .hold_logged_at
+        .is_none_or(|at| now.saturating_duration_since(at) >= UNPROVEN_HOLD_LOG);
+    if !due {
+        return;
+    }
+    clock.hold_logged_at = Some(now);
+    let line = format_unproven_hold(hold);
+    rbitcoin_log::info!("{line}");
 }
 
 /// Snapshot the coordination loop publishes for the status line.

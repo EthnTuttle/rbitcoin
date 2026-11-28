@@ -531,6 +531,12 @@ impl Drop for PeerBookSession {
 pub fn publish_status_snap(st: &IbdWorkState, hub: &ChainHub, board: &StatusBoard) {
     let headers = header_walk::header_status_view(st, hub);
     let peers = st.slots.iter().filter(|s| s.alive).count();
+    let bounds = header_walk::unproven_offer_bounds(st);
+    let minimum_work = hub
+        .milestone
+        .anchor
+        .map(|anchor| anchor.min_work_be)
+        .unwrap_or([0; 32]);
     board.publish(StatusSnap {
         peers,
         horizon: headers.horizon,
@@ -542,6 +548,14 @@ pub fn publish_status_snap(st: &IbdWorkState, hub: &ChainHub, board: &StatusBoar
         header_work_ok: headers.work_ok,
         header_walk: headers.walk,
         header_quiet: headers.quiet,
+        confirm_hold: progress::confirm_hold(&progress::ConfirmHoldView {
+            height_limit: bounds.height_limit,
+            matched: bounds.lead_from,
+            tip: hub.tip_height().unwrap_or(0),
+            headers: headers.height,
+            work: st.header_walk.tip_work(),
+            minimum_work,
+        }),
     });
 }
 
