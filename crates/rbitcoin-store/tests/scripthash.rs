@@ -5130,10 +5130,12 @@ fn a_read_after_a_published_batch_does_not_hold_the_mark() {
     }
     let mut recs: Vec<_> = fillers.iter().map(|key| rec(*key, 1, 0)).collect();
     recs.push(rec(victim, 3, 0));
-    let handle = t.ovf_file().io_handle();
-    rbitcoin_store::io_handle::arm_fail_preads(handle, 1);
+    // Thread-local: a per-fd arm is cleared by other tests while the first
+    // batch of this append is still committing.
+    let slab = rbitcoin_store::scripthash_layout::slab_bytes(0) as usize;
+    rbitcoin_store::io_handle::arm_fail_pread_len(slab, 1);
     let err = t.put_create_batch_append(&recs);
-    rbitcoin_store::io_handle::disarm_pwrite(handle);
+    rbitcoin_store::io_handle::disarm_fail_pread_len();
     assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
     assert!(
         !marker.exists(),
