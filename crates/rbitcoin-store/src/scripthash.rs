@@ -129,8 +129,9 @@ pub fn clear_sh_rebuild(store_dir: &Path) -> Result<(), StoreError> {
 /// bytes a durable head still points at (a same-class slab rewritten in
 /// place, a freed slab's free-list link, the alloc header), so after an
 /// unclean stop the index can read as valid and be wrong. A finished append
-/// or seal removes the file once that commit is synced. An unlink leaves it
-/// until [`ScriptHashTable::flush`]. The node refuses to start while it is
+/// or seal removes the file once that commit is synced, unless an earlier
+/// unlink still owes a flush. An unlink leaves it until
+/// [`ScriptHashTable::flush`]. The node refuses to start while it is
 /// present (#2074).
 pub const SH_DIRTY_NAME: &str = "scripthash.dirty";
 
@@ -171,58 +172,11 @@ fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-// How many `dirty_publish` calls are on this thread. A seal inside one
-// does not open a second mark.
-thread_local! {
-    static PUBLISH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-struct PublishDepth;
-
-impl PublishDepth {
-    fn enter() -> Self {
-        PUBLISH_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
-    }
-
-    fn current() -> u32 {
-        PUBLISH_DEPTH.with(|depth| depth.get())
-    }
-}
-
-impl Drop for PublishDepth {
-    fn drop(&mut self) {
-        PUBLISH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static PUBLISH_ERROR_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `hook` once on this thread after a failed `dirty_publish` has set
-/// `held` and dropped its read guard. A flush from the hook is the confirm
-/// thread entering at that point.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_sh_publish_error_probe(hook: impl FnOnce() + 'static) {
-    PUBLISH_ERROR_PROBE.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(hook));
-    });
-}
-
-#[cfg(debug_assertions)]
-fn take_sh_publish_error_probe() -> Option<Box<dyn FnOnce()>> {
-    PUBLISH_ERROR_PROBE.with(|slot| slot.borrow_mut().take())
-}
-
 /// [`SH_DIRTY_NAME`] for one open table. A writer marks before it writes
 /// and holds `scope` for the write. [`ScriptHashTable::flush`] clears the
-/// mark only if no write started since its sync began (`gen` unchanged), and
-/// never while `held`: a mark found at open, or one a failed write left, is
-/// for bytes a sync does not repair, so only a wipe removes it.
+/// mark only if no write started since its sync began (`gen` unchanged).
+/// That full flush is what clears `flush_owed`. It never clears `held`:
+/// a mark found at open, or one a failed write left, stays until a wipe.
 struct ShDirty {
     scope: RwLock<()>,
     state: Mutex<ShDirtyState>,
@@ -230,7 +184,11 @@ struct ShDirty {
 
 struct ShDirtyState {
     marked: bool,
+    /// A failed write. Stays until a wipe. A later flush does not clear it.
     held: bool,
+    /// An unlink or a deferred empty-head commit returned. Its alloc header
+    /// is not synced. A full flush clears this. An append does not.
+    flush_owed: bool,
     gen: u64,
 }
 
@@ -242,6 +200,7 @@ impl ShDirty {
             state: Mutex::new(ShDirtyState {
                 marked,
                 held: marked,
+                flush_owed: false,
                 gen: 0,
             }),
         }
@@ -250,6 +209,15 @@ impl ShDirty {
     /// A write returned an error partway: keep the mark until a wipe.
     fn hold(&self) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).held = true;
+    }
+
+    /// An unlink or deferred empty-head commit returned. Only a full flush
+    /// may drop the mark.
+    fn owe_flush(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_owed = true;
     }
 
     fn begin(
@@ -285,6 +253,7 @@ impl ShDirty {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::remove_marker(&mut s, store_dir)?;
         s.held = false;
+        s.flush_owed = false;
         Ok(())
     }
 
@@ -302,10 +271,23 @@ impl ShDirty {
         crate::file::fsync_parent_dir(store_dir).map_err(|e| StoreError::io(store_dir, e))
     }
 
-    fn clear_if_unchanged(&self, store_dir: &Path, gen: u64) -> Result<(), StoreError> {
+    /// Drop the mark when `gen` is still the sampled one.
+    ///
+    /// A publish synced only its own bytes, so it leaves a mark an earlier
+    /// unlink still owes. A full flush synced every body and head, so it
+    /// clears that debt when no newer write has started.
+    fn clear_if_unchanged(
+        &self,
+        store_dir: &Path,
+        gen: u64,
+        full_flush: bool,
+    ) -> Result<(), StoreError> {
         let _quiet = self.scope.write().unwrap_or_else(|e| e.into_inner());
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.marked && !s.held && s.gen == gen {
+        if full_flush && s.gen == gen {
+            s.flush_owed = false;
+        }
+        if s.marked && !s.held && !s.flush_owed && s.gen == gen {
             fsync_sh_dirs(store_dir)?;
             Self::remove_marker(&mut s, store_dir)?;
         }
@@ -1985,8 +1967,10 @@ impl ScriptHashTable {
         if recs.is_empty() {
             return Ok((0, AppendTiming::default()));
         }
-        // Sort, seed, and stage only read. The commit marks, publishes, and
-        // drops the mark. A failed read here leaves the previous index.
+        // Sort and seed only read. A failed read leaves the previous index.
+        // A stage that moves a body allocator and then fails holds the mark
+        // until a wipe. The commit drops the mark once it is synced, unless
+        // an earlier unlink still owes a flush.
         self.append_staged_creates(recs)
     }
 
@@ -2006,6 +1990,7 @@ impl ScriptHashTable {
         timing.seed_ns = t_seed.elapsed().as_nanos() as u64;
 
         let mut written = 0usize;
+        let mut alloc_moved = false;
         let mut i = 0usize;
         while i < order.len() {
             if self.ingest_room() == 0 {
@@ -2037,7 +2022,14 @@ impl ScriptHashTable {
                     .get(&key)
                     .cloned()
                     .unwrap_or((ShHeadValue::Empty, KeyHome::Absent));
-                self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh)?;
+                if let Err(e) =
+                    self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh, &mut alloc_moved)
+                {
+                    if alloc_moved {
+                        self.hold_dirty()?;
+                    }
+                    return Err(e);
+                }
                 staged = staged.saturating_add(1);
             }
             timing.body_ns = timing
@@ -2097,6 +2089,7 @@ impl ScriptHashTable {
         mut fk_vals: Vec<u64>,
         cur: &ShHeadValue,
         kh: KeyHome,
+        alloc_moved: &mut bool,
     ) -> Result<(), StoreError> {
         fk_vals.sort_unstable();
         fk_vals.dedup();
@@ -2124,7 +2117,16 @@ impl ScriptHashTable {
             });
         let mut alloc = alloc_mu.lock().unwrap();
         let free_before = alloc.free_head;
-        let new_val = self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs)?;
+        let bump_before = alloc.bump;
+        let live_before = alloc.live_count;
+        let staged = self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs);
+        if alloc.bump != bump_before
+            || alloc.live_count != live_before
+            || alloc.free_head != free_before
+        {
+            *alloc_moved = true;
+        }
+        let new_val = staged?;
         stage.popped |= alloc.free_head != free_before;
         drop(alloc);
         batch.head_final.push((key, new_val, kh));
@@ -2400,7 +2402,9 @@ impl ScriptHashTable {
         while i < ups.len() {
             let room = self.ingest_room();
             if room == 0 {
-                self.seal_ingest()?;
+                // The commit that called us already holds the mark. A nested
+                // `seal_ingest` would take the same read guard and deadlock.
+                self.seal_ingest_inner()?;
                 continue;
             }
             self.ensure_ingest()?;
@@ -2427,19 +2431,15 @@ impl ScriptHashTable {
         if load < ScriptHashHead::SH_SEAL_LOAD {
             return Ok(());
         }
-        self.seal_ingest()
+        // Same as the room check in `ingest_insert_many`: already under the
+        // commit's mark. `seal_ingest` is the seal that runs outside one.
+        self.seal_ingest_inner()
     }
 
     #[doc(hidden)]
     pub fn seal_ingest(&self) -> Result<(), StoreError> {
         if self.ingest.lock().unwrap().is_none() {
             return Ok(());
-        }
-        // A seal from inside a commit is already under that commit's mark.
-        // Marking again would bump the generation and the outer clear would
-        // leave the file in place.
-        if PublishDepth::current() > 0 {
-            return self.seal_ingest_inner();
         }
         self.dirty_publish(|| self.seal_ingest_inner())
     }
@@ -3082,7 +3082,7 @@ impl ScriptHashTable {
     pub fn flush(&self) -> Result<(), StoreError> {
         let gen = self.dirty.quiet_gen();
         self.flush_synced()?;
-        self.dirty.clear_if_unchanged(&self.store_dir, gen)
+        self.dirty.clear_if_unchanged(&self.store_dir, gen, true)
     }
 
     /// Process exit. A dirty index gets the full synced [`Self::flush`], which
@@ -3118,17 +3118,15 @@ impl ScriptHashTable {
     ///
     /// The mark stays through the write, including a seal this commit
     /// started. The clear syncs `scripthash.body`, `scripthash.head`, and
-    /// `scripthash.ovf` before it unlinks the file. An error holds the mark
-    /// until a wipe, and a later quiet commit does not clear a held mark.
+    /// `scripthash.ovf` before it unlinks the file. It does not unlink a
+    /// mark an earlier unlink still owes, and it does not clear a held
+    /// mark. An error holds the mark until a wipe.
     fn dirty_publish<T>(
         &self,
         write: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let (scope, gen) = self.dirty.begin(&self.store_dir)?;
-        let out = {
-            let _depth = PublishDepth::enter();
-            write()
-        };
+        let out = write();
         // `hold` before the guard drops. `flush` waits on that guard, then
         // unlinks the mark unless `held` is already set.
         if out.is_err() {
@@ -3137,22 +3135,17 @@ impl ScriptHashTable {
         drop(scope);
         match out {
             Ok(value) => {
-                self.dirty.clear_if_unchanged(&self.store_dir, gen)?;
+                self.dirty.clear_if_unchanged(&self.store_dir, gen, false)?;
                 Ok(value)
             }
-            Err(err) => {
-                #[cfg(debug_assertions)]
-                if let Some(hook) = take_sh_publish_error_probe() {
-                    hook();
-                }
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
     /// Run a write that can land in place with [`SH_DIRTY_NAME`] set for its
-    /// whole span. An error keeps the mark until a wipe. The mark stays
-    /// until [`Self::flush`].
+    /// whole span. An error keeps the mark until a wipe. A success owes a
+    /// flush: the alloc header is not synced, and the next append must not
+    /// drop the mark.
     pub(crate) fn dirty_write<T>(
         &self,
         write: impl FnOnce() -> Result<T, StoreError>,
@@ -3161,6 +3154,8 @@ impl ScriptHashTable {
         let out = write();
         if out.is_err() {
             self.dirty.hold();
+        } else {
+            self.dirty.owe_flush();
         }
         out
     }

@@ -251,7 +251,8 @@ Core `-txindex` (we always keep Class A + `tx.head` for by-txid lookup).
 land in place, so a scripthash commit marks `store/scripthash.dirty` before
 it writes and removes the mark once that commit is synced. An unlink leaves
 the mark until the next index flush (about every second while the index
-catches up, and at a clean shutdown). If the process dies while the mark is
+catches up, and at a clean shutdown). A later append does not clear it.
+If the process dies while the mark is
 present (a kill -9, an out-of-memory kill or a power cut), the next start
 with `--sh-index` exits with a "torn write" error, because the index can
 read as valid and be wrong. A mark left by an index write that failed (a

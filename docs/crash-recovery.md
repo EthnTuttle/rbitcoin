@@ -239,13 +239,16 @@ file must exist. A strong bit a fence run names is set again by
 `restore_strong_from_fence`.
 
 The scripthash index is still gated. An append marks only for its commit
-and its seal, then removes `scripthash.dirty` once that commit is synced:
+and its seal, then removes `scripthash.dirty` once that commit is synced,
+unless an earlier unlink still owes a flush:
 payloads, every head word the commit wrote, the free-list links, and the
 alloc header that names those frees. The clear syncs `scripthash.body`,
-`scripthash.head`, and `scripthash.ovf` before it unlinks the mark. Sorting,
-seeding, and staging do not mark. An unlink or a deferred empty-head commit
-still leaves the mark until a full synced `ScriptHashTable::flush`. That
-flush removes the mark only when no write started since its sync began, and
+`scripthash.head`, and `scripthash.ovf` before it unlinks the mark. Sorting
+and seeding do not mark. A stage that moves a body allocator and then fails
+holds the mark until a wipe. An unlink or a deferred empty-head commit
+still leaves the mark until a full synced `ScriptHashTable::flush`. A later
+append or seal does not clear that mark. That flush removes the mark only
+when no write started since its sync began, and
 never a mark that was present at open or that a failed write left. A clean
 shutdown of a dirty index runs that flush. `scripthash.include_hwm` still
 advances only after the flush, so a lagging watermark replays a published

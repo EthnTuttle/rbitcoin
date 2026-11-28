@@ -205,6 +205,10 @@ static EINTR_FALLOCATE: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mute
 #[cfg(debug_assertions)]
 static FAIL_PREAD: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
 
+/// Ignore this many preads on these fds before [`FAIL_PREAD`] counts.
+#[cfg(debug_assertions)]
+static PREAD_SKIP: std::sync::Mutex<Vec<(IoHandle, u32)>> = std::sync::Mutex::new(Vec::new());
+
 #[cfg(debug_assertions)]
 fn disk_full_errno() -> i32 {
     #[cfg(unix)]
@@ -296,6 +300,7 @@ pub fn disarm_short_pwrite() {
     SYNC_SKIP.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SYNC_DELAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
     FAIL_PREAD.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PREAD_SKIP.lock().unwrap_or_else(|e| e.into_inner()).clear();
     disarm_fail_pread_len();
 }
 
@@ -336,6 +341,10 @@ pub fn disarm_pwrite(handle: IoHandle) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(h, _)| *h != handle);
     FAIL_PREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(h, _)| *h != handle);
+    PREAD_SKIP
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(h, _)| *h != handle);
@@ -480,6 +489,22 @@ fn take_one(slot: &std::cell::Cell<u32>) -> bool {
     true
 }
 
+/// Let `skip` preads on `handle` succeed, then fail the next `n`.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_fail_pread_after(handle: IoHandle, skip: u32, n: u32) {
+    let mut slots = PREAD_SKIP.lock().unwrap_or_else(|e| e.into_inner());
+    if skip == 0 {
+        slots.retain(|(h, _)| *h != handle);
+    } else if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
+        slot.1 = skip;
+    } else {
+        slots.push((handle, skip));
+    }
+    drop(slots);
+    arm_fail_preads(handle, n);
+}
+
 /// Fail the next `n` preads on `handle` before any byte is returned.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
@@ -592,19 +617,19 @@ fn take_armed(arms: &std::sync::Mutex<Vec<(IoHandle, u32)>>, handle: IoHandle) -
 
 #[cfg(debug_assertions)]
 fn take_fail_pread(handle: IoHandle) -> bool {
-    let mut slots = FAIL_PREAD.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = slots.iter().position(|(h, _)| *h == handle) else {
-        return false;
-    };
-    if slots[i].1 == 0 {
-        slots.swap_remove(i);
-        return false;
+    {
+        let mut skips = PREAD_SKIP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = skips.iter().position(|(h, _)| *h == handle) {
+            if skips[i].1 > 0 {
+                skips[i].1 -= 1;
+                if skips[i].1 == 0 {
+                    skips.swap_remove(i);
+                }
+                return false;
+            }
+        }
     }
-    slots[i].1 -= 1;
-    if slots[i].1 == 0 {
-        slots.swap_remove(i);
-    }
-    true
+    take_armed(&FAIL_PREAD, handle)
 }
 
 /// Fail the next `n` eight-byte pwrites on `handle` without storing a byte.
