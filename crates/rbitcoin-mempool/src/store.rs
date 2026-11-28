@@ -1823,8 +1823,8 @@ pub fn open_or_init_meta(path: &Path) -> Result<(File, u64, u32, u32, u16), Memp
         let generation = le_u64!(buf, 8);
         let slot_cap = le_u32!(buf, 16);
         let live_count = le_u32!(buf, 20);
-        if slot_cap == 0 {
-            return Err(MempoolError::Corrupt("slot_cap zero"));
+        if !(1..=MAX_SLOT_CAP).contains(&slot_cap) {
+            return Err(MempoolError::Corrupt("slot_cap range"));
         }
         Ok((file, generation, slot_cap, live_count, schema))
     } else {

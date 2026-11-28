@@ -156,9 +156,7 @@ pub fn decode_packed(
     off += n;
     let (n_out, n) = read_compact_size(&buf[off..])?;
     off += n;
-    let left = buf.len() - off;
-    let n_in = count_fits(n_in, left, MIN_VIN_LEN, "packed live counts")?;
-    let n_out = count_fits(n_out, left, 1, "packed live counts")?;
+    let n_in = count_fits(n_in, buf.len() - off, MIN_VIN_LEN, "packed live counts")?;
     let mut input = Vec::with_capacity(n_in);
     let mut vins = Vec::with_capacity(n_in);
     for _ in 0..n_in {
@@ -167,7 +165,8 @@ pub fn decode_packed(
         input.push(txin);
         vins.push(aux);
     }
-    let mut output = Vec::with_capacity(n_out as usize);
+    let n_out = count_fits(n_out, buf.len() - off, MIN_VOUT_LEN, "packed live counts")?;
+    let mut output = Vec::with_capacity(n_out);
     for _ in 0..n_out {
         let (rec, n) = OutputRecord::decode_at(&buf[off..])
             .map_err(|_| MempoolError::Corrupt("packed vout"))?;
@@ -333,6 +332,8 @@ pub fn decode_vin(buf: &[u8]) -> Result<(TxIn, VinAux, usize), MempoolError> {
 
 /// Fewest bytes a packed vin takes: flags, prev txid and a one-byte vout.
 const MIN_VIN_LEN: usize = 1 + 32 + 1;
+/// Fewest bytes an [`OutputRecord`] takes: flags and a one-byte amount.
+const MIN_VOUT_LEN: usize = 1 + 1;
 
 /// Check a count read from disk against the `left` bytes that must hold it,
 /// at least `min_len` each, before it sizes a buffer.

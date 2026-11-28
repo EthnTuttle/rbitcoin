@@ -1839,9 +1839,18 @@ fn open_or_init_meta_reads_written_fields_and_rejects_bad_files() {
     write_meta_bytes(&mut buf, 1, 0, 0);
     fs::write(&path, buf).unwrap();
     match open_or_init_meta(&path) {
-        Err(MempoolError::Corrupt(m)) => assert!(m.contains("slot_cap zero"), "{m}"),
+        Err(MempoolError::Corrupt(m)) => assert!(m.contains("slot_cap range"), "{m}"),
         Err(err) => panic!("{err}"),
         Ok(_) => panic!("zero slot_cap opened"),
+    }
+    // Growth stops at MAX_SLOT_CAP, and a missing `slots` is created at
+    // this size, so a larger one is a torn meta, not a table to allocate.
+    write_meta_bytes(&mut buf, 1, MAX_SLOT_CAP + 1, 0);
+    fs::write(&path, buf).unwrap();
+    match open_or_init_meta(&path) {
+        Err(MempoolError::Corrupt(m)) => assert!(m.contains("slot_cap range"), "{m}"),
+        Err(err) => panic!("{err}"),
+        Ok(_) => panic!("slot_cap past MAX_SLOT_CAP opened"),
     }
     let mut junk = [0u8; META_LEN];
     junk[0..4].copy_from_slice(b"BAD!");
