@@ -196,6 +196,28 @@ impl Drop for PublishDepth {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static PUBLISH_ERROR_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` once on this thread after a failed `dirty_publish` has set
+/// `held` and dropped its read guard. A flush from the hook is the confirm
+/// thread entering at that point.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_sh_publish_error_probe(hook: impl FnOnce() + 'static) {
+    PUBLISH_ERROR_PROBE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(debug_assertions)]
+fn take_sh_publish_error_probe() -> Option<Box<dyn FnOnce()>> {
+    PUBLISH_ERROR_PROBE.with(|slot| slot.borrow_mut().take())
+}
+
 /// [`SH_DIRTY_NAME`] for one open table. A writer marks before it writes
 /// and holds `scope` for the write. [`ScriptHashTable::flush`] clears the
 /// mark only if no write started since its sync began (`gen` unchanged), and
@@ -3107,6 +3129,11 @@ impl ScriptHashTable {
             let _depth = PublishDepth::enter();
             write()
         };
+        // `hold` before the guard drops. `flush` waits on that guard, then
+        // unlinks the mark unless `held` is already set.
+        if out.is_err() {
+            self.dirty.hold();
+        }
         drop(scope);
         match out {
             Ok(value) => {
@@ -3114,7 +3141,10 @@ impl ScriptHashTable {
                 Ok(value)
             }
             Err(err) => {
-                self.dirty.hold();
+                #[cfg(debug_assertions)]
+                if let Some(hook) = take_sh_publish_error_probe() {
+                    hook();
+                }
                 Err(err)
             }
         }

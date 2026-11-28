@@ -4828,6 +4828,39 @@ fn a_published_append_drops_the_dirty_mark() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A flush from the confirm thread can run in the gap after a failed publish
+/// drops its read guard and before it holds the mark. That flush must not
+/// unlink `scripthash.dirty`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_flush_during_a_failed_publish_leaves_the_mark() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
+        ingest_path(&dir),
+        ingest_oa_slots(HeadScale::Tiny),
+    )
+    .unwrap();
+    let handle = head.file.io_handle();
+    *t.ingest.lock().unwrap() = Some(head);
+    let ptr = &t as *const ScriptHashTable;
+    rbitcoin_store::scripthash::arm_sh_publish_error_probe(move || {
+        // SAFETY: `ptr` is `t` on this thread, and the hook runs before `t` drops.
+        let _ = unsafe { &*ptr }.flush();
+    });
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let err = t
+        .put_create_batch_append(&[rec(script_hash(&[0x62]), 1, 0)])
+        .expect_err("the new ingest head was not synced");
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(
+        dir.join(SH_DIRTY_NAME).exists(),
+        "a flush in the failed publish unlinked the mark"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The first keys into an empty ingest are one bulk fill. That fill has no
 /// `.ahead` image, so the commit has to sync the head file itself before it
 /// drops the mark. A failed sync leaves the mark.
