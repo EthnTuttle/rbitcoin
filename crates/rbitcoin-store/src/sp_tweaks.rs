@@ -181,12 +181,13 @@ impl SpTweaksTable {
     }
 
     /// Both directories and `meta` are on disk. Only a missing path is
-    /// `false`; any other stat error is returned. `meta` is checked whenever
-    /// `idx/` is a directory, so its error is never hidden by a missing body.
+    /// `false`; a stat error on either directory, or on `meta` under an
+    /// `idx/` directory, is returned.
     pub fn files_present(dir: &Path) -> Result<bool, StoreError> {
-        Ok(stat(&Self::idx_dir(dir))?.is_some_and(|m| m.is_dir())
-            && stat(&Self::meta_path(dir))?.is_some()
-            && stat(&Self::body_dir(dir))?.is_some_and(|m| m.is_dir()))
+        let idx = stat(&Self::idx_dir(dir))?.is_some_and(|m| m.is_dir());
+        let body = stat(&Self::body_dir(dir))?.is_some_and(|m| m.is_dir());
+        let meta = idx && stat(&Self::meta_path(dir))?.is_some();
+        Ok(meta && body)
     }
 
     /// Pre-17 single files (not the schema-17 directories).
@@ -292,6 +293,8 @@ impl SpTweaksTable {
     /// Open existing dirs, or create empty ones. Leftover single files are dropped.
     pub fn open_or_create(dir: impl AsRef<Path>, origin: Height) -> Result<Self, StoreError> {
         let dir = dir.as_ref();
+        // Before anything is unlinked, so a stat error leaves every file.
+        let present = Self::files_present(dir)?;
         if Self::discard_legacy_files(dir) {
             rbitcoin_log::warn!(
                 "sp_tweaks: dropped leftover single-file idx/body; recreating origin={}",
@@ -301,7 +304,7 @@ impl SpTweaksTable {
         let idx_d = Self::idx_dir(dir);
         let body_d = Self::body_dir(dir);
         let any_dir = stat(&idx_d)?.is_some() || stat(&body_d)?.is_some();
-        match (Self::files_present(dir)?, any_dir) {
+        match (present, any_dir) {
             (true, _) => {
                 let t = Self::open(dir)?;
                 if t.origin != origin.0 {
