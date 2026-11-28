@@ -757,6 +757,9 @@ impl ScriptHashHead {
             self.file.write_at(run_off, &run)?;
         }
         self.set_occupied_known(final_slot.len() as u64)?;
+        // No `.ahead` image on this path. The caller drops `scripthash.dirty`
+        // when this returns, so the head file has to be durable first.
+        self.file.sync_data_only()?;
         Ok(())
     }
 

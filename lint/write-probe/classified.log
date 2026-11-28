@@ -13,3 +13,8 @@ PROBE MULTI_SECTOR scripthash.ovf/body rbitcoin_store::scripthash::StagedSlabs::
     rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append::{{closure}}
     rbitcoin_store::scripthash::ScriptHashTable::dirty_write
     rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append
+PROBE MULTI_SECTOR scripthash.ovf/ingest rbitcoin_store::scripthash::ScriptHashTable::apply_head_upserts#db468a0a26990601 end=6160 off=16 len=3072
+    rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch::{{closure}}
+    rbitcoin_store::scripthash::ScriptHashTable::dirty_publish
+    rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch
+    rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append

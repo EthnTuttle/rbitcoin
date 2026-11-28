@@ -4828,6 +4828,34 @@ fn a_published_append_drops_the_dirty_mark() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The first keys into an empty ingest are one bulk fill. That fill has no
+/// `.ahead` image, so the commit has to sync the head file itself before it
+/// drops the mark. A failed sync leaves the mark.
+#[cfg(debug_assertions)]
+#[test]
+fn a_first_append_syncs_the_new_ingest_head_before_the_mark_drops() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
+        ingest_path(&dir),
+        ingest_oa_slots(HeadScale::Tiny),
+    )
+    .unwrap();
+    let handle = head.file.io_handle();
+    *t.ingest.lock().unwrap() = Some(head);
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let err = t
+        .put_create_batch_append(&[rec(script_hash(&[0x61]), 1, 0)])
+        .expect_err("the new ingest head was not synced");
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(
+        dir.join(SH_DIRTY_NAME).exists(),
+        "a failed ingest sync dropped the mark"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Sorting and seeding read the old index. A failed read writes nothing, so
 /// it must not leave a mark that would rebuild a commit that never started.
 #[cfg(debug_assertions)]

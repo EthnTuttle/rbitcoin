@@ -386,7 +386,8 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   naming it is durable. The link is synced, then the header that names it,
   then that header is synced. The header is one sector. A seal this commit
   started returns before the mark drops, and the clear syncs the index
-  directories first. A crash before the mark drops still rebuilds. A crash
+  directories first. A crash before the mark drops leaves the mark, and a
+  start with the index on refuses until the index is rebuilt. A crash
   after it is this commit, and a lagging `include_hwm` replays as a no-op.
 - Disconnect tip: **one unlink per scripthash**. A megakey drops that block's
   creates from the tail pages. The page the head names is updated before

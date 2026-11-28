@@ -1191,8 +1191,6 @@ fn retarget_ingest_after_seal(heads: &mut HashMap<[u8; 32], (ShHeadValue, KeyHom
     }
 }
 
-/// Remember the head file `apply_head_upserts` updates in place for `key`,
-/// once per main shard or for the sealed overflow files.
 impl ScriptHashTable {
     pub fn create(dir: &std::path::Path) -> Result<Self, StoreError> {
         Self::create_with_scale(dir, HeadScale::Mainnet)
