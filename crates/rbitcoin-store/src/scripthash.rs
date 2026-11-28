@@ -423,6 +423,10 @@ struct IngestBatch<'a> {
     head_final: Vec<([u8; 32], ShHeadValue, KeyHome)>,
     stages: BTreeMap<usize, BodyStage<'a>>,
     written: usize,
+    /// A body allocator in this batch changed and has not published.
+    alloc_moved: bool,
+    /// Those bodies, as they were before this batch's first change.
+    snaps: Vec<AllocSnap<'a>>,
 }
 
 /// Body slab allocator state (persisted in alloc header).
@@ -432,6 +436,30 @@ pub struct AllocState {
     pub live_count: u64,
     pub bump: u64,
     pub free_head: [u64; SH_MAX_CLASS as usize + 1],
+}
+
+/// Allocator words from before this batch's first mutation of one body.
+struct AllocSnap<'a> {
+    alloc: &'a Mutex<AllocState>,
+    state: AllocState,
+}
+
+fn remember_alloc<'a>(
+    snaps: &mut Vec<AllocSnap<'a>>,
+    alloc: &'a Mutex<AllocState>,
+    state: &AllocState,
+) {
+    let id = std::ptr::from_ref(alloc) as usize;
+    if snaps
+        .iter()
+        .any(|snap| std::ptr::from_ref(snap.alloc) as usize == id)
+    {
+        return;
+    }
+    snaps.push(AllocSnap {
+        alloc,
+        state: *state,
+    });
 }
 
 #[doc(hidden)]
@@ -1968,9 +1996,10 @@ impl ScriptHashTable {
             return Ok((0, AppendTiming::default()));
         }
         // Sort and seed only read. A failed read leaves the previous index.
-        // A stage that moves a body allocator and then fails holds the mark
-        // until a wipe. The commit drops the mark once it is synced, unless
-        // an earlier unlink still owes a flush.
+        // A move that does not publish holds the mark until a wipe. When
+        // that mark cannot be written, the allocator returns to the words
+        // from before the move. A published batch drops the mark once it
+        // is synced, unless an earlier unlink still owes a flush.
         self.append_staged_creates(recs)
     }
 
@@ -1990,7 +2019,6 @@ impl ScriptHashTable {
         timing.seed_ns = t_seed.elapsed().as_nanos() as u64;
 
         let mut written = 0usize;
-        let mut alloc_moved = false;
         let mut i = 0usize;
         while i < order.len() {
             if self.ingest_room() == 0 {
@@ -2022,12 +2050,8 @@ impl ScriptHashTable {
                     .get(&key)
                     .cloned()
                     .unwrap_or((ShHeadValue::Empty, KeyHome::Absent));
-                if let Err(e) =
-                    self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh, &mut alloc_moved)
-                {
-                    if alloc_moved {
-                        self.hold_dirty()?;
-                    }
+                if let Err(e) = self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh) {
+                    self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
                     return Err(e);
                 }
                 staged = staged.saturating_add(1);
@@ -2041,7 +2065,10 @@ impl ScriptHashTable {
             let t_head = std::time::Instant::now();
             let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
             let before = self.ovf_seal_stamp();
-            self.commit_staged_batch(&batch, flush_each)?;
+            if let Err(e) = self.commit_staged_batch(&batch, flush_each) {
+                self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+                return Err(e);
+            }
             if self.ovf_seal_stamp() != before {
                 retarget_ingest_after_seal(&mut heads);
             }
@@ -2089,7 +2116,6 @@ impl ScriptHashTable {
         mut fk_vals: Vec<u64>,
         cur: &ShHeadValue,
         kh: KeyHome,
-        alloc_moved: &mut bool,
     ) -> Result<(), StoreError> {
         fk_vals.sort_unstable();
         fk_vals.dedup();
@@ -2116,6 +2142,7 @@ impl ScriptHashTable {
                 popped: false,
             });
         let mut alloc = alloc_mu.lock().unwrap();
+        remember_alloc(&mut batch.snaps, alloc_mu, &alloc);
         let free_before = alloc.free_head;
         let bump_before = alloc.bump;
         let live_before = alloc.live_count;
@@ -2124,7 +2151,7 @@ impl ScriptHashTable {
             || alloc.live_count != live_before
             || alloc.free_head != free_before
         {
-            *alloc_moved = true;
+            batch.alloc_moved = true;
         }
         let new_val = staged?;
         stage.popped |= alloc.free_head != free_before;
@@ -2177,7 +2204,8 @@ impl ScriptHashTable {
     /// and it has to be durable before the mark drops: until then the payload
     /// `used` is new and the head `used` is old, which reads as `Corrupt`.
     /// The free below runs only after this, so a live slab is not linked
-    /// while a durable head still names it.
+    /// while a durable head still names it. A sealed key syncs the one L0
+    /// file that holds it, or L1 when no L0 does.
     fn sync_upserted_heads(
         &self,
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
@@ -2204,14 +2232,58 @@ impl ScriptHashTable {
             }
         }
         if sealed {
-            for h in self.sealed_ovf.lock().unwrap().iter() {
-                h.flush()?;
+            self.sync_sealed_upserts(upserts)?;
+        }
+        Ok(())
+    }
+
+    /// Fsync the sealed files this commit wrote. The lock stays across the
+    /// locate and those fsyncs so a compact cannot move the indexes.
+    fn sync_sealed_upserts(
+        &self,
+        upserts: &[([u8; 32], ShHeadValue, KeyHome)],
+    ) -> Result<(), StoreError> {
+        let mut need_l1 = false;
+        {
+            let sealed = self.sealed_ovf.lock().unwrap();
+            let mut idxs = Vec::new();
+            for (key, _, home) in upserts {
+                if *home != KeyHome::SealedOvf {
+                    continue;
+                }
+                match Self::sealed_l0_index(&sealed, key)? {
+                    Some(i) => {
+                        if !idxs.contains(&i) {
+                            idxs.push(i);
+                        }
+                    }
+                    None => need_l1 = true,
+                }
             }
+            for i in idxs {
+                sealed[i].flush()?;
+            }
+        }
+        if need_l1 {
             if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
                 l1.head.flush()?;
             }
         }
         Ok(())
+    }
+
+    /// Keep the mark when a moved allocator did not publish. A mark that
+    /// cannot be written puts those bodies back, so a later flush does not
+    /// persist a header the commit never started.
+    fn hold_moved_or_restore(&self, moved: bool, snaps: &[AllocSnap<'_>]) {
+        if !moved {
+            return;
+        }
+        if self.hold_dirty().is_err() {
+            for snap in snaps {
+                *snap.alloc.lock().unwrap() = snap.state;
+            }
+        }
     }
 
     /// Link the slabs a class change replaced once the heads that named them
@@ -2326,7 +2398,16 @@ impl ScriptHashTable {
         Ok(missed)
     }
 
-    #[doc(hidden)]
+    fn sealed_l0_index(sealed: &[SortedHead], key: &[u8; 32]) -> Result<Option<usize>, StoreError> {
+        let hk = head_key_from_full(key);
+        for (i, head) in sealed.iter().enumerate().rev() {
+            if head.locate_rec(&hk)?.is_some() {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn sealed_ovf_update_rev(
         &self,
         sealed: &[SortedHead],

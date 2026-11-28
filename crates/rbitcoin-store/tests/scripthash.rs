@@ -5102,6 +5102,160 @@ fn an_append_after_an_unlink_keeps_the_dirty_mark() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A published batch drops the mark. A later key in the same append that
+/// fails its read before the allocator moves must not hold that mark.
+#[cfg(debug_assertions)]
+#[test]
+fn a_read_after_a_published_batch_does_not_hold_the_mark() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    let victim = script_hash(&[0xee]);
+    t.put_create_batch_append(&[rec(victim, 1, 0), rec(victim, 2, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    let room = rbitcoin_store::scripthash_head::ScriptHashHead::seal_room(
+        ingest_oa_slots(HeadScale::Tiny),
+        1,
+    ) as usize;
+    let mut fillers = Vec::new();
+    let mut n = 0u32;
+    while fillers.len() < room {
+        let key = script_hash(&n.to_le_bytes());
+        if key < victim {
+            fillers.push(key);
+        }
+        n += 1;
+    }
+    let mut recs: Vec<_> = fillers.iter().map(|key| rec(*key, 1, 0)).collect();
+    recs.push(rec(victim, 3, 0));
+    let handle = t.ovf_file().io_handle();
+    rbitcoin_store::io_handle::arm_fail_preads(handle, 1);
+    let err = t.put_create_batch_append(&recs);
+    rbitcoin_store::io_handle::disarm_pwrite(handle);
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert!(
+        !marker.exists(),
+        "a read after a published batch held a clean index"
+    );
+    assert_eq!(create_fks(&t, &fillers[0]), vec![1]);
+    assert_eq!(create_fks(&t, &victim), vec![1, 2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The marker rename can land and its directory sync still fail. The
+/// allocator has already moved. The next append must not drop that file.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_marker_sync_holds_the_mark_for_the_next_append() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    t.put_create_batch_append(&[rec(script_hash(&[0x71]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+    let err = t.put_create_batch_append(&[rec(script_hash(&[0x72]), 1, 0)]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert!(marker.exists(), "the marker rename did not land");
+    t.put_create_batch_append(&[rec(script_hash(&[0x73]), 1, 0)])
+        .unwrap();
+    assert!(
+        marker.exists(),
+        "the next append cleared a mark whose commit never started"
+    );
+    t.flush().unwrap();
+    assert!(
+        marker.exists(),
+        "a flush cleared a mark a failed commit left"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both tries to create the marker fail. The allocator moved in memory and
+/// nothing was published. A flush must persist the header from before that
+/// move.
+#[cfg(debug_assertions)]
+#[test]
+fn a_marker_that_cannot_be_written_restores_the_allocator() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    t.put_create_batch_append(&[rec(script_hash(&[0x81]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(2);
+    let err = t.put_create_batch_append(&[
+        rec(script_hash(&[0x82]), 1, 0),
+        rec(script_hash(&[0x82]), 2, 0),
+    ]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    t.flush().unwrap();
+    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap_or_else(|e| {
+            panic!("a flush published an allocator whose commit never started: {e}")
+        })
+        .0;
+    assert_eq!(
+        after.live_count, before.live_count,
+        "a flush published an allocator whose commit never started"
+    );
+    assert_eq!(after.bump, before.bump);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A same-class update of one sealed file syncs that file. An older sealed
+/// file this commit did not write stays unsynced, and the mark still drops.
+#[test]
+fn a_sealed_append_does_not_sync_an_untouched_overflow_file() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    let older = script_hash(&[0xa1]);
+    let newer = script_hash(&[0xb2]);
+    t.put_create_batch_append(&[rec(older, 1, 0), rec(older, 2, 0)])
+        .unwrap();
+    let first: Vec<_> = (0..204u32)
+        .map(|i| rec(script_hash(&[(i & 0xff) as u8, (i >> 8) as u8, 0x11]), 1, 0))
+        .collect();
+    t.put_create_batch_append(&first).unwrap();
+    assert!(
+        t.ingest.lock().unwrap().is_none(),
+        "first fill did not seal"
+    );
+    t.put_create_batch_append(&[rec(newer, 1, 0), rec(newer, 2, 0)])
+        .unwrap();
+    let second: Vec<_> = (0..204u32)
+        .map(|i| rec(script_hash(&[(i & 0xff) as u8, (i >> 8) as u8, 0x22]), 1, 0))
+        .collect();
+    t.put_create_batch_append(&second).unwrap();
+    assert_eq!(t.sealed_ovf.lock().unwrap().len(), 2);
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    let untouched = {
+        let g = t.sealed_ovf.lock().unwrap();
+        rbitcoin_store::io_handle::IoHandle::from_file(&g[0].file)
+    };
+    rbitcoin_store::io_handle::arm_fail_sync(untouched, 1);
+    let out = t.put_create_batch_append(&[rec(newer, 3, 0)]);
+    rbitcoin_store::io_handle::disarm_sync(untouched);
+    assert!(
+        out.is_ok(),
+        "an untouched sealed file blocked the append: {out:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the mark stayed after a commit that did not write the armed file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write that returns an error partway may have left half its bytes. Its
 /// mark is held until a wipe, even after a later write and flush succeed.
 #[test]
