@@ -180,9 +180,10 @@ impl SpTweaksTable {
         SegDirs::new(Self::idx_dir(dir), Self::body_dir(dir), TableKind::SpTweaks)
     }
 
-    /// Both directories and `meta` are on disk. Only a missing path is
-    /// `false`; a stat error on either directory, or on `meta` under an
-    /// `idx/` directory, is returned.
+    /// `Ok(true)` when `idx/` and `body/` are directories and `meta` is
+    /// present; `Ok(false)` when any of them is missing or a directory is not
+    /// one. A stat error on either directory, or on `meta` under an `idx/`
+    /// directory, is returned.
     pub fn files_present(dir: &Path) -> Result<bool, StoreError> {
         let idx = stat(&Self::idx_dir(dir))?.is_some_and(|m| m.is_dir());
         let body = stat(&Self::body_dir(dir))?.is_some_and(|m| m.is_dir());
