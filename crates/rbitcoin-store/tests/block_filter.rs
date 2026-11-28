@@ -966,4 +966,5 @@ fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
     fs::rename(&aside, &meta).unwrap();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     assert_eq!(t.next_height(), Height(2));
+    assert_eq!(t.filter(Height(1)).unwrap(), Some((vec![1u8; 4], slot(1))));
 }

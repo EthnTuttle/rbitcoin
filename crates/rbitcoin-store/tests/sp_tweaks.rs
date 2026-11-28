@@ -741,27 +741,38 @@ fn a_failed_first_create_is_retried_by_open_or_create() {
     assert_eq!(t.next_height(), Height(6));
 }
 
-/// A `meta` that cannot be stat'd is not a missing `meta`. Open refuses and
-/// keeps both directories; with `meta` readable again the index opens whole.
+/// A `meta` that cannot be stat'd is not a missing `meta`, even with the
+/// body directory gone. Open refuses and deletes nothing; with both back the
+/// index opens whole.
 #[cfg(unix)]
 #[test]
 fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
     let dir = tmp_dir();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    tweak[32] = 0xab;
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
-    t.put_block(Height(5), &[None]).unwrap();
+    t.put_block(Height(5), &[Some(tweak)]).unwrap();
     drop(t);
     let meta = SpTweaksTable::meta_path(&dir);
-    let aside = dir.join("meta.aside");
-    fs::rename(&meta, &aside).unwrap();
+    let meta_aside = dir.join("meta.aside");
+    fs::rename(&meta, &meta_aside).unwrap();
     // A link to itself: every stat of `meta` fails with ELOOP.
     std::os::unix::fs::symlink(&meta, &meta).unwrap();
-    match SpTweaksTable::open_or_create(&dir, Height(5)) {
+    let refused = |dir: &Path| match SpTweaksTable::open_or_create(dir, Height(5)) {
         Err(StoreError::Io { path, .. }) => assert_eq!(path, meta),
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("open_or_create replaced an index it could not stat"),
-    }
+    };
+    refused(&dir);
+    let body = SpTweaksTable::body_dir(&dir);
+    let body_aside = dir.join("body.aside");
+    fs::rename(&body, &body_aside).unwrap();
+    refused(&dir);
+    fs::rename(&body_aside, &body).unwrap();
     fs::remove_file(&meta).unwrap();
-    fs::rename(&aside, &meta).unwrap();
+    fs::rename(&meta_aside, &meta).unwrap();
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
     assert_eq!(t.next_height(), Height(6));
+    assert_eq!(t.get_block(Height(5), 1).unwrap(), Some(vec![Some(tweak)]));
 }

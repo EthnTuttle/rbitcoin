@@ -181,11 +181,12 @@ impl SpTweaksTable {
     }
 
     /// Both directories and `meta` are on disk. Only a missing path is
-    /// `false`; any other stat error is returned.
+    /// `false`; any other stat error is returned. `meta` is checked whenever
+    /// `idx/` is a directory, so its error is never hidden by a missing body.
     pub fn files_present(dir: &Path) -> Result<bool, StoreError> {
         Ok(stat(&Self::idx_dir(dir))?.is_some_and(|m| m.is_dir())
-            && stat(&Self::body_dir(dir))?.is_some_and(|m| m.is_dir())
-            && stat(&Self::meta_path(dir))?.is_some())
+            && stat(&Self::meta_path(dir))?.is_some()
+            && stat(&Self::body_dir(dir))?.is_some_and(|m| m.is_dir()))
     }
 
     /// Pre-17 single files (not the schema-17 directories).
