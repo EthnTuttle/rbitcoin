@@ -699,10 +699,33 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
         let answer = read_answer(&mut short).await;
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
 
-        // The paused clock moves only once every task waits, so the server
-        // has set its deadline and parked on the body before time passes it.
+        // The stall goes over an in-memory pipe into the listener's
+        // connection code. A paused clock moves once every task waits, and
+        // loopback bytes still in flight look like waiting, so over a socket
+        // the clock could pass the client's timeout before the server read
+        // the head. Over the pipe the server has parked on the body, with its
+        // deadline set, before any task waits.
+        let (ctx, _ctx_dir) = http_wait_ctx();
+        let app = rpc_app(AppState {
+            ctx,
+            auth: RpcAuth::new("test-token"),
+            cookie: None,
+            work_queue: Arc::new(Semaphore::new(DEFAULT_RPC_WORK_QUEUE)),
+            rest_queue: Arc::new(Semaphore::new(DEFAULT_RPC_WORK_QUEUE)),
+            rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
+            rest: false,
+            require_auth: true,
+        });
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(());
+        let (server, mut stalled) = tokio::io::duplex(1024);
         tokio::time::pause();
-        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::spawn(serve_rpc_connection(
+            server,
+            app,
+            RPC_WRITE_TIMEOUT,
+            RPC_MIN_DRAIN_RATE,
+            stop_rx,
+        ));
         stalled
             .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")
             .await
