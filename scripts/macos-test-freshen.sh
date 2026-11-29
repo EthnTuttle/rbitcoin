@@ -9,14 +9,15 @@
 # dependency newer than the crate that uses it, and cargo rebuilds that
 # crate.
 #
-# The stamp is target/dev/CACHEDIR.TAG. The pinned rust-cache post step
-# deletes every other file in that directory before upload, and a full
-# cache hit does not upload again. The tag is the one root file it keeps.
+# The stamp is target/macos-src.sha, outside target/dev. The pinned
+# rust-cache post step cleans target/dev before upload, and a full hit
+# does not upload again, so a stamp inside that tree never comes back.
+# A separate actions cache stores this one file under the source hash.
 set -euo pipefail
 
 root="${RBTC_FRESHEN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 target="${RBTC_FRESHEN_TARGET:-$root/target/dev}"
-stamp="$target/CACHEDIR.TAG"
+stamp="${RBTC_FRESHEN_STAMP:-$root/target/macos-src.sha}"
 # Older than any dep-info written by a real cargo build.
 rewind_mtime=1
 
@@ -58,13 +59,18 @@ for path in files:
 PY
 }
 
+if [[ "${1:-}" == hash ]]; then
+  source_hash
+  exit 0
+fi
+
 if [[ "${1:-}" == save ]]; then
-  mkdir -p "$target"
+  mkdir -p "$(dirname "$stamp")"
   source_hash >"$stamp"
   exit 0
 fi
 
-if [[ ! -d "$target" || ! -f "$stamp" ]]; then
+if [[ ! -f "$stamp" ]]; then
   echo "freshen: no-stamp"
   exit 0
 fi
