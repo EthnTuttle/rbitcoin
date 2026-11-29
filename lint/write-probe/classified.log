@@ -18,3 +18,8 @@ PROBE MULTI_SECTOR scripthash.ovf/ingest rbitcoin_store::scripthash::ScriptHashT
     rbitcoin_store::scripthash::ScriptHashTable::dirty_publish
     rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch
     rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append
+PROBE MULTI_SECTOR scripthash.ovf/ingest rbitcoin_store::scripthash::ScriptHashTable::apply_head_upserts#stageflush end=6160 off=3088 len=3072
+    rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch::{{closure}}
+    rbitcoin_store::scripthash::ShDirty::mark_and_run
+    rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch
+    rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append
