@@ -1295,7 +1295,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         at(MininginfoPoint::BeforeRecheck);
         Ok((tip, rec, next, hashps))
     };
-    let disconnects = || ctx.query.disconnect.load(Ordering::Acquire);
+    let disconnects = || ctx.query.disconnect_gen.load(Ordering::Acquire);
     let mut samples = 0;
     let (tip, rec, next, hashps) = loop {
         let gen = disconnects();
@@ -1782,7 +1782,7 @@ pub fn cheap_submit_tx_reject(
             f(point);
         }
     };
-    let disconnects = || query.disconnect.load(Ordering::Acquire);
+    let disconnects = || query.disconnect_gen.load(Ordering::Acquire);
     let gen = disconnects();
     let tip = tip_at(query)?;
     #[cfg(debug_assertions)]
