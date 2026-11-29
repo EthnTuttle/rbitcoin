@@ -295,13 +295,10 @@ jobs:
           prefix-key: v1-ws
           workspaces: ". -> target/dev"
           cache-workspace-crates: "true"
-      # Checkout stamps sources at now. Cached dep-info is older, so
-      # cargo rebuilds unchanged crates. Make the cache newer.
+      # Checkout stamps sources at now. Touch restored artifacts only
+      # when their source hash still matches, so a real edit rebuilds.
       - name: freshen cached crates
-        run: |
-          if [ -d target/dev ]; then
-            find target/dev -exec touch {} +
-          fi
+        run: ./scripts/macos-test-freshen.sh
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
@@ -316,6 +313,8 @@ jobs:
           echo "TMPDIR=$mount" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes
+      - name: stamp workspace sources
+        run: ./scripts/macos-test-freshen.sh save
 
   # NixOS module eval. It reads no suite artifact, so it waits for qc
   # only. coverage does not need this job.

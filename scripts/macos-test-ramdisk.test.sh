@@ -64,32 +64,36 @@ macos_test_job() {
   awk '/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p' "$ROOT/.github/workflows/ci.yml"
 }
 assert_ok "macos-test caches workspace crates under a new key" bash -c '
+  set -euo pipefail
   job=$1
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+cache-workspace-crates: \"true\"$"
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+prefix-key: v1-ws$"
+  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+run: \\./scripts/macos-test-freshen\\.sh$"
+  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+run: \\./scripts/macos-test-freshen\\.sh save$"
 ' _ "$(macos_test_job)"
 
-freshen_step_body() {
-  awk '
-    /^  macos-test:/ { in_job = 1; next }
-    in_job && /^  [a-z]/ { exit }
-    in_job && /^      - name: freshen cached crates$/ { in_step = 1; next }
-    in_step && /^        run: \|$/ { in_body = 1; next }
-    in_body && !/^          / { exit }
-    in_body { sub(/^          /, ""); print }
-  ' "$ROOT/.github/workflows/ci.yml"
-}
-assert_ok "macos-test freshens restored crate mtimes" bash -c '
-  body=$1; work=$2
-  test -n "$body"
-  mkdir -p "$work/target/dev/deps"
-  old="$work/target/dev/deps/lib.rlib"
-  ref="$work/ref"
+assert_ok "a matching source stamp freshens artifacts and a change does not" bash -c '
+  set -euo pipefail
+  root=$1; script=$2
+  mkdir -p "$root/crates/pkg" "$root/target/dev/deps"
+  printf "fn x() {}\n" >"$root/crates/pkg/lib.rs"
+  printf "[package]\nname = \"pkg\"\n" >"$root/crates/pkg/Cargo.toml"
+  printf "[workspace]\n" >"$root/Cargo.toml"
+  printf "lock\n" >"$root/Cargo.lock"
+  old="$root/target/dev/deps/lib.rlib"
+  ref="$root/ref"
   : >"$old"
   touch -d "@0" "$old" "$ref"
-  (cd "$work" && bash -c "$body")
+  export RBTC_FRESHEN_ROOT="$root" RBTC_FRESHEN_TARGET="$root/target/dev"
+  bash "$script" save
+  bash "$script"
   find "$old" -newer "$ref" | grep -q .
-' _ "$(freshen_step_body)" "$WORK/fresh"
+  printf "fn x() { let _ = 1; }\n" >"$root/crates/pkg/lib.rs"
+  touch -d "@0" "$old"
+  bash "$script"
+  mtime=$(stat -c %Y "$old")
+  test "$mtime" = 0
+' _ "$WORK/fresh-src" "$ROOT/scripts/macos-test-freshen.sh"
 
 assert_ok "macos-test ram disk step writes TMPDIR" bash -c '
   body=$1; root=$2; envfile=$3; pathbin=$4
