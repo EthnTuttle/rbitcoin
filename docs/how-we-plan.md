@@ -33,7 +33,6 @@ for each plan step:
   1. Red      new test; targeted run; see red. No production edit yet.
   2. Green    smallest production change; targeted run; see green.
   3. Suite    cargo test --workspace; confirm green.
-               (operator VM: skip; see rearden-vm-HOST.md)
   4. Refactor fold one-offs; production and tests; still green.
   5. Gates    local CI except coverage (commands in ship-pr).
   6. Commit   then the next step.
@@ -46,10 +45,7 @@ after the last step (optional):
 Edits inside Red and Green stay targeted: `cargo test -p <crate> …` and
 `cargo test -p <crate> --test suite <filter>`. Do not `cargo check --tests` after every
 edit. The workspace suite is step 3 (and again in step 5 if Refactor
-changed code). `rearden-grok[bot]` on the operator VM does not run it.
-That host cannot take a full suite regularly. Targeted `-p` tests are the
-local proof, and GitHub Actions runs the workspace suite
-([`rearden-vm-HOST.md`](../rearden-vm-HOST.md)). Other identities run step 3.
+changed code).
 
 ### Agent RAM
 

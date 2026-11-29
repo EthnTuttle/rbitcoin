@@ -252,7 +252,7 @@ The workspace `cargo test` step in the required `test` job and
 
 **Baseline (agent VM, warm test profile, 2026-08-07):** full `cargo test --workspace` was **~1000 s (~17 min)** before store fan-in scale fixes. After parameterizing fan-in targets and shrinking SH head default benches (`6588b62` era): `rbitcoin-store --lib` serial **~26 s** (was **~498 s**); `sorted_run` module **~1 s** (was **~191 s**).
 
-**CI-class (2026-08-17):** required GitHub Actions `test` job (`ubuntu-latest`, `cargo test --workspace` + node/cli build) is **~85 s** (PR 85). That sample met the ≤3 min budget and the **&lt;2 min** stretch on that day's CI hardware. The dates in this section are samples. Remeasure when a change feels slow. Do not loop full-suite timing as a planning spike. Package walls below are still the local budget. The operator VM in [`rearden-vm-HOST.md`](rearden-vm-HOST.md) does not run this suite.
+**CI-class (2026-08-17):** required GitHub Actions `test` job (`ubuntu-latest`, `cargo test --workspace` + node/cli build) is **~85 s** (PR 85). That sample met the ≤3 min budget and the **&lt;2 min** stretch on that day's CI hardware. The dates in this section are samples. Remeasure when a change feels slow. Do not loop full-suite timing as a planning spike. Package walls below are still the local budget.
 
 **Agent VM (2026-10-03, warm test profile, tmpfs runner):** `cargo test --workspace` was **199.3 s** on `1d2f8896` and **117.2 s** / **118.5 s** after this cut, rebased onto current master. `end_of_ibd` went from **83.8 s** to **~23 s** (the work-fork journey was two 30 s stall waits, then **~5 s**). `cross_surface` went from **19.3 s** to **~9.5 s**. `integration_multinode` stayed **~32 s**.
 
