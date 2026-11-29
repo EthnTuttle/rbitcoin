@@ -4615,7 +4615,8 @@ pub struct UnprovenOfferBounds {
     pub bytes_left: Option<u64>,
 }
 
-fn unproven_matched(st: &IbdWorkState) -> Option<u32> {
+#[doc(hidden)]
+pub fn unproven_matched(st: &IbdWorkState) -> Option<u32> {
     if !st.header_walk.origin || st.header_walk.proven {
         return None;
     }

@@ -375,7 +375,11 @@ impl ConfirmFeed {
     }
 
     /// Class A bytes still allowed above the match. `None` once the lead has lifted.
+    /// A clear `byte_capped` flag skips the feed lock.
     pub fn unproven_bytes_left(&self) -> Option<u64> {
+        if !self.byte_capped.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner.lock().unwrap().lead_bytes_left
     }
 

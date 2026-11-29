@@ -537,13 +537,7 @@ pub fn publish_status_snap(
     let headers = header_walk::header_status_view(st, hub);
     let peers = st.slots.iter().filter(|s| s.alive).count();
     let height_limit = header_walk::unproven_confirm_limit(st);
-    let matched = height_limit
-        .map(|_| {
-            st.header_walk
-                .witness_height
-                .unwrap_or(st.header_walk.base_height)
-        })
-        .unwrap_or(0);
+    let matched = header_walk::unproven_matched(st).unwrap_or(0);
     let minimum_work = hub
         .milestone
         .anchor
