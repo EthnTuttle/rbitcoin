@@ -2360,6 +2360,28 @@ async fn coin_reads_refuse_while_the_pool_is_held() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
+/// A block that connects while a balance read runs moves the settle
+/// generation, so that read is refused. The read samples again, pins the
+/// tip the connect left, and answers (#2160).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn balance_read_across_a_connect_answers_at_the_new_tip() {
+    let mut pad = pool_pad().await;
+    let mp = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        let hold = mp.template_hold();
+        pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
+        drop(hold);
+        Ok(())
+    });
+    let sh = pad.sh.clone();
+    let bal = pad
+        .call(1, "blockchain.scripthash.get_balance", json!([sh]))
+        .await;
+    assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
 /// Electrum reads count against Electrum's ceiling of the store-read
 /// budget. With a budget of two and the other surfaces on, Electrum may hold
 /// one permit: with it held, a read waits although the budget has room, so

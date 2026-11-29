@@ -1438,16 +1438,22 @@ fn dispatch_off_worker(
         let r = dispatch_pinned(method, params, q, cfg, p, mp, &mut work, None, false, None);
         return (r, work, None);
     }
-    // Before the pin: a read that waits out a connect then pins the tip that
-    // connect left. A read at a named block never meets the pool.
+    // Each read samples before it pins, so one that waits out a connect pins
+    // the tip that connect left, and a read a tip move refused can run once
+    // more on a new sample. A read at a named block never meets the pool.
     let at_block = matches!(take_trailing_asof(method, params), Ok((_, Some(_))));
-    let settle0 =
-        (method_reads_settled(method) && !at_block).then(|| rbitcoin_net::pool_settle(mp));
-    let (r, view) = electrum_at_chain_view(q, method, params, |q, params, view, is_asof| {
-        dispatch_pinned(
-            method, params, q, cfg, p, mp, &mut work, view, is_asof, settle0,
-        )
-    });
+    let reads_settled = method_reads_settled(method) && !at_block;
+    let read = |work: &mut ElectrumConn| {
+        let settle0 = reads_settled.then(|| rbitcoin_net::pool_settle(mp));
+        let (r, view) = electrum_at_chain_view(q, method, params, |q, params, view, is_asof| {
+            dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle0)
+        });
+        (r, view, settle0)
+    };
+    let (mut r, mut view, settle0) = read(&mut work);
+    if r.is_err() && settle_moved(mp, settle0) {
+        (r, view, _) = read(&mut work);
+    }
     (r, work, view)
 }
 
@@ -2176,7 +2182,7 @@ impl OutpointTouch {
     }
 }
 
-/// A point in an outpoint read where a test can act: reorg, or fail the read.
+/// A point in a coin read where a test can act: move the tip, or fail the read.
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutpointReadStep {
@@ -2186,10 +2192,13 @@ pub enum OutpointReadStep {
     StatusStart,
     /// [`outpoint_status`] after the confirmed spender read.
     StatusSpender,
+    /// `blockchain.scripthash.get_balance` after the confirmed balance read,
+    /// before the settle check.
+    BalanceConfirmed,
 }
 
 #[cfg(debug_assertions)]
-type OutpointReadHook = fn(&Query) -> Result<(), String>;
+type OutpointReadHook = Box<dyn FnOnce(&Query) -> Result<(), String> + Send>;
 
 #[cfg(debug_assertions)]
 static OUTPOINT_READ_HOOKS: std::sync::Mutex<Vec<(usize, OutpointReadStep, OutpointReadHook)>> =
@@ -2202,12 +2211,12 @@ static OUTPOINT_READ_HOOKS: std::sync::Mutex<Vec<(usize, OutpointReadStep, Outpo
 pub fn set_outpoint_read_hook_for_test(
     query: &Query,
     step: OutpointReadStep,
-    hook: OutpointReadHook,
+    hook: impl FnOnce(&Query) -> Result<(), String> + Send + 'static,
 ) {
     OUTPOINT_READ_HOOKS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((std::ptr::from_ref(query) as usize, step, hook));
+        .push((std::ptr::from_ref(query) as usize, step, Box::new(hook)));
 }
 
 #[cfg(debug_assertions)]
@@ -3383,6 +3392,14 @@ fn method_reads_settled(method: &str) -> bool {
     )
 }
 
+/// The pool's settle generation moved since `settle0`: a connect,
+/// disconnect or reorg began or ended after the sample.
+fn settle_moved(mempool: Option<&MempoolHub>, settle0: Option<u64>) -> bool {
+    settle0
+        .zip(mempool)
+        .is_some_and(|(s, m)| m.pool_settle_gen() != s)
+}
+
 #[doc(hidden)]
 pub fn dispatch_with_join(
     method: &str,
@@ -3777,6 +3794,7 @@ fn dispatch_method(
                         .map_err(|e| e.to_string())
                 },
             )?;
+            outpoint_read_step(query, OutpointReadStep::BalanceConfirmed)?;
             if !is_asof && asof.is_none() {
                 if let Some(mp) = mempool {
                     b.unconfirmed = mp
