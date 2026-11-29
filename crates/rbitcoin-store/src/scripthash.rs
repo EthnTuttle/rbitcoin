@@ -173,13 +173,17 @@ fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
 }
 
 /// [`SH_DIRTY_NAME`] for one open table. A writer marks before it writes
-/// and holds `scope` for the write. [`ScriptHashTable::flush`] clears the
-/// mark only if no write started since its sync began (`gen` unchanged).
+/// and holds `scope` for the write. A stage holds that scope from the
+/// allocator move until the commit publishes or puts the words back.
+/// [`ScriptHashTable::flush`] and [`ScriptHashTable::flush_async`] store
+/// allocators under the write side, so they wait out that stage. A flush
+/// clears the mark only if no write started since its sync began (`gen`
+/// unchanged).
 /// That full flush is what clears `flush_owed`. It never clears `held`:
 /// a mark found at open, or one a failed write left, stays until a wipe.
 struct ShDirty {
-    scope: RwLock<()>,
-    state: Mutex<ShDirtyState>,
+    scope: crate::sync::RwLock<()>,
+    state: crate::sync::Mutex<ShDirtyState>,
 }
 
 struct ShDirtyState {
@@ -196,8 +200,8 @@ impl ShDirty {
     fn open(store_dir: &Path) -> Self {
         let marked = sh_dirty_marked(store_dir);
         Self {
-            scope: RwLock::new(()),
-            state: Mutex::new(ShDirtyState {
+            scope: crate::sync::RwLock::new(()),
+            state: crate::sync::Mutex::new(ShDirtyState {
                 marked,
                 held: marked,
                 flush_owed: false,
@@ -220,11 +224,17 @@ impl ShDirty {
             .flush_owed = true;
     }
 
-    fn begin(
-        &self,
-        store_dir: &Path,
-    ) -> Result<(std::sync::RwLockReadGuard<'_, ()>, u64), StoreError> {
-        let scope = self.scope.read().unwrap_or_else(|e| e.into_inner());
+    fn lock_read(&self) -> crate::sync::RwLockReadGuard<'_, ()> {
+        self.scope.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_write(&self) -> crate::sync::RwLockWriteGuard<'_, ()> {
+        self.scope.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Bump `gen` and create the mark when it is absent. The caller holds
+    /// `scope`: taking it again here deadlocks.
+    fn mark_locked(&self, store_dir: &Path) -> Result<u64, StoreError> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.gen = s.gen.wrapping_add(1);
         let gen = s.gen;
@@ -232,12 +242,39 @@ impl ShDirty {
             crate::file::write_synced_tmp_rename(&store_dir.join(SH_DIRTY_NAME), &[1])?;
             s.marked = true;
         }
+        Ok(gen)
+    }
+
+    /// Mark, run `write`, and on error `hold` before returning. The caller
+    /// holds `scope`, so that `hold` lands before the guard drops.
+    fn mark_and_run<T>(
+        &self,
+        store_dir: &Path,
+        write: impl FnOnce() -> Result<T, StoreError>,
+    ) -> (Result<T, StoreError>, u64) {
+        let gen = match self.mark_locked(store_dir) {
+            Ok(gen) => gen,
+            Err(err) => return (Err(err), 0),
+        };
+        let out = write();
+        if out.is_err() {
+            self.hold();
+        }
+        (out, gen)
+    }
+
+    fn begin(
+        &self,
+        store_dir: &Path,
+    ) -> Result<(crate::sync::RwLockReadGuard<'_, ()>, u64), StoreError> {
+        let scope = self.lock_read();
+        let gen = self.mark_locked(store_dir)?;
         Ok((scope, gen))
     }
 
     /// The write count with no write in progress.
     fn quiet_gen(&self) -> u64 {
-        let _quiet = self.scope.write().unwrap_or_else(|e| e.into_inner());
+        let _quiet = self.lock_write();
         self.state.lock().unwrap_or_else(|e| e.into_inner()).gen
     }
 
@@ -248,7 +285,7 @@ impl ShDirty {
     /// The index files were wiped and the wipe synced: nothing is left to
     /// distrust.
     fn clear_after_wipe(&self, store_dir: &Path) -> Result<(), StoreError> {
-        let _quiet = self.scope.write().unwrap_or_else(|e| e.into_inner());
+        let _quiet = self.lock_write();
         fsync_sh_dirs(store_dir)?;
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::remove_marker(&mut s, store_dir)?;
@@ -282,7 +319,7 @@ impl ShDirty {
         gen: u64,
         full_flush: bool,
     ) -> Result<(), StoreError> {
-        let _quiet = self.scope.write().unwrap_or_else(|e| e.into_inner());
+        let _quiet = self.lock_write();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if full_flush && s.gen == gen {
             s.flush_owed = false;
@@ -293,6 +330,126 @@ impl ShDirty {
         }
         Ok(())
     }
+}
+
+/// Test gate: the append thread pauses after a stage moves the allocator
+/// and before that commit starts. A flush on another thread must still be
+/// waiting here.
+#[cfg(debug_assertions)]
+struct StagedCommitPause {
+    state: std::sync::Mutex<StagedCommitPauseState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(debug_assertions)]
+struct StagedCommitPauseState {
+    reached: bool,
+    release: bool,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static PAUSE_BEFORE_STAGED_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(debug_assertions)]
+fn staged_commit_pause() -> &'static std::sync::Mutex<Option<std::sync::Arc<StagedCommitPause>>> {
+    static GATE: std::sync::Mutex<Option<std::sync::Arc<StagedCommitPause>>> =
+        std::sync::Mutex::new(None);
+    &GATE
+}
+
+/// Arm one pause on this thread, after the next staged batch and before its
+/// commit. The append thread calls [`pause_before_staged_commit`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_pause_before_staged_commit() {
+    let gate = std::sync::Arc::new(StagedCommitPause {
+        state: std::sync::Mutex::new(StagedCommitPauseState {
+            reached: false,
+            release: false,
+        }),
+        cv: std::sync::Condvar::new(),
+    });
+    *staged_commit_pause()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    PAUSE_BEFORE_STAGED_COMMIT.with(|slot| slot.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn pause_before_staged_commit() {
+    if !PAUSE_BEFORE_STAGED_COMMIT.with(|slot| slot.replace(false)) {
+        return;
+    }
+    let Some(gate) = staged_commit_pause()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.reached = true;
+    gate.cv.notify_all();
+    while !state.release {
+        state = gate.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Wait until the armed append reaches the pause. `false` on timeout.
+/// The gate is installed on the append thread, so this polls until that
+/// thread publishes it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn wait_staged_commit(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    let gate = loop {
+        if let Some(gate) = staged_commit_pause()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            break gate;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    let start = std::time::Instant::now();
+    while !state.reached {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        let (next, wait) = gate
+            .cv
+            .wait_timeout(state, left)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if wait.timed_out() && !state.reached {
+            return false;
+        }
+    }
+    true
+}
+
+/// Let the paused append commit.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn release_staged_commit() {
+    let Some(gate) = staged_commit_pause()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.release = true;
+    gate.cv.notify_all();
 }
 
 /// Load durable inclusion HWM (`0` if missing/corrupt).
@@ -2035,46 +2192,68 @@ impl ScriptHashTable {
             let t_body = std::time::Instant::now();
             let mut batch = IngestBatch::default();
             let mut staged = 0u64;
-            while i < order.len() && staged < room {
-                let key = recs[order[i]].scripthash;
-                let mut fk_vals: Vec<u64> = Vec::new();
-                while i < order.len() && recs[order[i]].scripthash == key {
-                    let fk = recs[order[i]].create_tx_fk;
-                    if !fk.is_null() {
-                        fk_vals.push(fk.0);
+            let mut t_head = None;
+            // The read side covers the move and the commit. A flush stores
+            // allocators under the write side, so it waits. Clear takes that
+            // write side too, and runs after this guard drops.
+            let published = {
+                let _scope = self.dirty.lock_read();
+                while i < order.len() && staged < room {
+                    let key = recs[order[i]].scripthash;
+                    let mut fk_vals: Vec<u64> = Vec::new();
+                    while i < order.len() && recs[order[i]].scripthash == key {
+                        let fk = recs[order[i]].create_tx_fk;
+                        if !fk.is_null() {
+                            fk_vals.push(fk.0);
+                        }
+                        i += 1;
                     }
-                    i += 1;
+                    if fk_vals.is_empty() {
+                        continue;
+                    }
+                    let (cur, kh) = heads
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or((ShHeadValue::Empty, KeyHome::Absent));
+                    if let Err(e) = self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh) {
+                        self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+                        return Err(e);
+                    }
+                    staged = staged.saturating_add(1);
                 }
-                if fk_vals.is_empty() {
-                    continue;
+                timing.body_ns = timing
+                    .body_ns
+                    .saturating_add(t_body.elapsed().as_nanos() as u64);
+                if batch.head_final.is_empty() {
+                    None
+                } else {
+                    #[cfg(debug_assertions)]
+                    pause_before_staged_commit();
+                    t_head = Some(std::time::Instant::now());
+                    let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
+                    let before = self.ovf_seal_stamp();
+                    match self.commit_staged_batch(&batch, flush_each) {
+                        Ok(gen) => Some((gen, before, batch.written)),
+                        Err(e) => return Err(e),
+                    }
                 }
-                let (cur, kh) = heads
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or((ShHeadValue::Empty, KeyHome::Absent));
-                if let Err(e) = self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh) {
-                    self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
-                    return Err(e);
-                }
-                staged = staged.saturating_add(1);
-            }
-            timing.body_ns = timing
-                .body_ns
-                .saturating_add(t_body.elapsed().as_nanos() as u64);
-            if batch.head_final.is_empty() {
+            };
+            let Some((gen, before, n)) = published else {
                 continue;
+            };
+            if let Err(e) = self.dirty.clear_if_unchanged(&self.store_dir, gen, false) {
+                let _ = self.hold_dirty();
+                return Err(e);
             }
-            let t_head = std::time::Instant::now();
-            let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
-            let before = self.ovf_seal_stamp();
-            self.commit_staged_batch(&batch, flush_each)?;
+            if let Some(t_head) = t_head {
+                timing.head_ns = timing
+                    .head_ns
+                    .saturating_add(t_head.elapsed().as_nanos() as u64);
+            }
             if self.ovf_seal_stamp() != before {
                 retarget_ingest_after_seal(&mut heads);
             }
-            timing.head_ns = timing
-                .head_ns
-                .saturating_add(t_head.elapsed().as_nanos() as u64);
-            written = written.saturating_add(batch.written);
+            written = written.saturating_add(n);
         }
         Ok((written, timing))
     }
@@ -2163,30 +2342,32 @@ impl ScriptHashTable {
     ///
     /// A payload on a popped offset waits for a durable header that no longer
     /// names it. A body that popped nothing writes its payloads before the
-    /// first barrier.
+    /// first barrier. The caller holds `dirty.scope` and drops it before
+    /// clearing `gen`.
     fn commit_staged_batch(
         &self,
         batch: &IngestBatch<'_>,
         flush_each: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         // `started` is set only after the mark is up. A failure before that
         // wrote nothing, so the old allocator can return. After it, heads
         // and the new header may already be durable: copying the snapshot
         // back would let a later flush reuse a slab a head still names.
         let mut started = false;
-        let result = self.dirty_publish(|| {
+        let (result, gen) = self.dirty.mark_and_run(&self.store_dir, || {
             started = true;
             self.land_staged_batch(batch, flush_each)?;
             self.maybe_seal_ingest()
         });
-        if result.is_err() {
-            if started {
-                let _ = self.hold_dirty();
-            } else {
-                self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+        match result {
+            Ok(()) => Ok(gen),
+            Err(err) => {
+                if !started {
+                    self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+                }
+                Err(err)
             }
         }
-        result
     }
 
     fn land_staged_batch(
@@ -2285,17 +2466,19 @@ impl ScriptHashTable {
         Ok(())
     }
 
-    /// Keep the mark when a moved allocator did not publish. A mark that
-    /// cannot be written puts those bodies back, so a later flush does not
-    /// persist a header the commit never started.
+    /// Keep the mark when a moved allocator did not publish. The caller holds
+    /// the read scope. A mark that cannot be written puts those bodies back,
+    /// so a later flush does not persist a header the commit never started.
     fn hold_moved_or_restore(&self, moved: bool, snaps: &[AllocSnap<'_>]) {
         if !moved {
             return;
         }
-        if self.hold_dirty().is_err() {
+        if self.dirty.mark_locked(&self.store_dir).is_err() {
             for snap in snaps {
                 *snap.alloc.lock().unwrap() = snap.state;
             }
+        } else {
+            self.dirty.hold();
         }
     }
 
@@ -2421,7 +2604,7 @@ impl ScriptHashTable {
         Ok(None)
     }
 
-    pub fn sealed_ovf_update_rev(
+    fn sealed_ovf_update_rev(
         &self,
         sealed: &[SortedHead],
         key: &[u8; 32],
@@ -3219,14 +3402,12 @@ impl ScriptHashTable {
         &self,
         write: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let (scope, gen) = self.dirty.begin(&self.store_dir)?;
-        let out = write();
-        // `hold` before the guard drops. `flush` waits on that guard, then
-        // unlinks the mark unless `held` is already set.
-        if out.is_err() {
-            self.dirty.hold();
-        }
-        drop(scope);
+        // `hold` runs inside `mark_and_run`, before this guard drops. `flush`
+        // waits on that guard, then unlinks the mark unless `held` is set.
+        let (out, gen) = {
+            let _scope = self.dirty.lock_read();
+            self.dirty.mark_and_run(&self.store_dir, write)
+        };
         match out {
             Ok(value) => {
                 self.dirty.clear_if_unchanged(&self.store_dir, gen, false)?;
@@ -3234,6 +3415,13 @@ impl ScriptHashTable {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Fail a publish after the mark is up. The model pairs this with `flush`.
+    #[cfg(loom)]
+    #[doc(hidden)]
+    pub fn publish_that_fails(&self) -> Result<(), StoreError> {
+        self.dirty_publish(|| Err(StoreError::Corrupt("scripthash model publish failed")))
     }
 
     /// Run a write that can land in place with [`SH_DIRTY_NAME`] set for its
@@ -3257,12 +3445,17 @@ impl ScriptHashTable {
     /// Mark [`SH_DIRTY_NAME`] before a write that can land in place. Hold the
     /// guard until the write returns.
     #[doc(hidden)]
-    pub fn begin_dirty_write(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, StoreError> {
+    pub fn begin_dirty_write(&self) -> Result<crate::sync::RwLockReadGuard<'_, ()>, StoreError> {
         Ok(self.dirty.begin(&self.store_dir)?.0)
     }
 
     fn flush_synced(&self) -> Result<(), StoreError> {
-        self.persist_all_allocs()?;
+        {
+            // Wait out a stage that has moved an allocator and has not
+            // published it or put the words back.
+            let _quiet = self.dirty.lock_write();
+            self.persist_all_allocs()?;
+        }
         self.flush_all_bodies()?;
         if let Some(h) = self.ingest.lock().unwrap().as_ref() {
             h.flush()?;
@@ -3282,7 +3475,12 @@ impl ScriptHashTable {
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {
-        self.persist_all_allocs()?;
+        {
+            // Same wait as `flush_synced`: an unmarked close still stores
+            // allocators, and a stage may not have marked yet.
+            let _quiet = self.dirty.lock_write();
+            self.persist_all_allocs()?;
+        }
         self.flush_all_bodies_async()?;
         if let Some(h) = self.ingest.lock().unwrap().as_ref() {
             h.flush_async()?;

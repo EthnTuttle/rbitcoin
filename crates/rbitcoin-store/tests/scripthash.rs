@@ -5212,6 +5212,69 @@ fn a_marker_that_cannot_be_written_restores_the_allocator() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A flush that runs after the allocator moves and before the commit must
+/// wait. Storing those words with no mark makes the next open read a bump
+/// past the file and fail, and it does not rebuild.
+#[cfg(debug_assertions)]
+#[test]
+fn a_flush_during_stage_waits_for_the_commit() {
+    let dir = tmp();
+    let t = std::sync::Arc::new(ScriptHashTable::create_tiny(&dir).unwrap());
+    let key = script_hash(&[0x92]);
+    t.put_create_batch_append(&[rec(script_hash(&[0x93]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    let append = {
+        let t = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || {
+            rbitcoin_store::scripthash::arm_pause_before_staged_commit();
+            t.put_create_batch_append(&[rec(key, 2, 0)])
+        })
+    };
+    assert!(
+        rbitcoin_store::scripthash::wait_staged_commit(std::time::Duration::from_secs(5)),
+        "the append did not reach the stage pause"
+    );
+    let flush = {
+        let t = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || t.flush())
+    };
+    let early = flush_finished(&flush, std::time::Duration::from_millis(400));
+    rbitcoin_store::scripthash::release_staged_commit();
+    let appended = append.join().unwrap();
+    let flushed = flush.join().unwrap();
+    assert!(
+        early.is_none(),
+        "flush stored a staged allocator before the commit: {early:?}"
+    );
+    appended.unwrap();
+    flushed.unwrap();
+    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    assert_eq!(after.live_count, before.live_count + 1);
+    assert_eq!(create_fks(&t, &key), vec![2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(debug_assertions)]
+fn flush_finished(
+    handle: &std::thread::JoinHandle<Result<(), StoreError>>,
+    timeout: std::time::Duration,
+) -> Option<()> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if handle.is_finished() {
+            return Some(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    handle.is_finished().then_some(())
+}
+
 /// The commit published, then the marker unlink's directory sync failed and
 /// the marker could not be put back. The allocator must stay on the
 /// published words. Putting the old bump back lets a later append reuse a

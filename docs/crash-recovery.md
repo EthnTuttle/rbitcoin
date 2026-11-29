@@ -245,7 +245,9 @@ payloads, every head word the commit wrote, the free-list links, and the
 alloc header that names those frees. The clear syncs `scripthash.body`,
 `scripthash.head`, and `scripthash.ovf` before it unlinks the mark. Sorting
 and seeding do not mark. A stage that moves a body allocator and then fails
-holds the mark until a wipe. An unlink or a deferred empty-head commit
+holds the mark until a wipe. A flush waits while that stage has not
+published the move or put the words back, so it cannot store those words
+with no mark. An unlink or a deferred empty-head commit
 still leaves the mark until a full synced `ScriptHashTable::flush`. A later
 append or seal does not clear that mark. That flush removes the mark only
 when no write started since its sync began, and
