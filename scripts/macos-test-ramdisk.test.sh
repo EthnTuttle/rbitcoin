@@ -45,8 +45,26 @@ assert_ok "a non-darwin host prints nothing" test -z "$plain"
 
 assert_ok "ram disk is APFS so a sparse set_len stays a hole" \
   grep -q 'erasevolume APFS' "$RUN"
-assert_ok "macos-test job sets TMPDIR from the ram disk" \
-  bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q macos-test-ramdisk.sh' _ "$ROOT/.github/workflows/ci.yml"
+
+# Run the macos-test `ram disk` step. A grep for the script name stays
+# green if that step stops writing TMPDIR.
+ram_disk_step_body() {
+  awk '
+    /^  macos-test:/ { in_job = 1; next }
+    in_job && /^  [a-z]/ { exit }
+    in_job && /^      - name: ram disk$/ { in_step = 1; next }
+    in_step && /^        run: \|$/ { in_body = 1; next }
+    in_body && !/^          / { exit }
+    in_body { sub(/^          /, ""); print }
+  ' "$ROOT/.github/workflows/ci.yml"
+}
+assert_ok "macos-test ram disk step writes TMPDIR" bash -c '
+  body=$1; root=$2; envfile=$3; pathbin=$4
+  test -n "$body"
+  : >"$envfile"
+  (cd "$root" && GITHUB_ENV="$envfile" PATH="$pathbin:$PATH" bash -c "$body")
+  grep -qx "TMPDIR=/Volumes/rbtc-test" "$envfile"
+' _ "$(ram_disk_step_body)" "$ROOT" "$WORK/github-env" "$WORK/bin"
 
 echo "macos-test-ramdisk: $PASS passed, $FAIL failed"
 ((FAIL == 0))
