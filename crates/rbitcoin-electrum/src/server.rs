@@ -1439,19 +1439,29 @@ fn dispatch_off_worker(
         return (r, work, None);
     }
     // Each read samples before it pins, so one that waits out a connect pins
-    // the tip that connect left, and a read a tip move refused can run once
-    // more on a new sample. A read at a named block never meets the pool.
+    // the tip that connect left. A settle refusal ends the pin's retries: a
+    // re-pin on that sample is refused again. A read at a named block never
+    // meets the pool.
     let at_block = matches!(take_trailing_asof(method, params), Ok((_, Some(_))));
     let reads_settled = method_reads_settled(method) && !at_block;
     let read = |work: &mut ElectrumConn| {
-        let settle0 = reads_settled.then(|| rbitcoin_net::pool_settle(mp));
+        let refused = std::cell::Cell::new(false);
+        let settle = reads_settled.then(|| ReadSettle::sample(mp, Some(&refused)));
         let (r, view) = electrum_at_chain_view(q, method, params, |q, params, view, is_asof| {
-            dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle0)
+            let r = dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle);
+            if refused.get() {
+                return Err(StoreError::Stale("chain view moved"));
+            }
+            Ok(r)
         });
-        (r, view, settle0)
+        (
+            r,
+            view,
+            refused.get() && settle.is_some_and(|s| s.moved(mp)),
+        )
     };
-    let (mut r, mut view, settle0) = read(&mut work);
-    if r.is_err() && settle_moved(mp, settle0) {
+    let (mut r, mut view, retry) = read(&mut work);
+    if retry {
         (r, view, _) = read(&mut work);
     }
     (r, work, view)
@@ -3341,6 +3351,9 @@ pub fn electrum_pin_kind(method: &str) -> ChainViewKind {
     }
 }
 
+/// Run `f` at the request's view: the `asof` block, or a pin of the live tip
+/// that [`Query::run_at_view`] retries while it dies mid-read. `f`'s `Err`
+/// ends those retries, and the read answers it.
 #[doc(hidden)]
 pub fn electrum_at_chain_view<F>(
     query: &Query,
@@ -3349,8 +3362,16 @@ pub fn electrum_at_chain_view<F>(
     mut f: F,
 ) -> (Result<Value, String>, Option<ChainView>)
 where
-    F: FnMut(&Query, &Value, Option<&ChainView>, bool) -> Result<Value, String>,
+    F: FnMut(
+        &Query,
+        &Value,
+        Option<&ChainView>,
+        bool,
+    ) -> Result<Result<Value, String>, rbitcoin_query::QueryError>,
 {
+    let reply = |out: Result<Result<Value, String>, rbitcoin_query::QueryError>| {
+        out.unwrap_or_else(|e| Err(e.to_string()))
+    };
     // A leftover watermark must not choose the error. `asof:` ahead of that
     // mark is `asof not on chain`; at or behind it the pin succeeds and the
     // later gate says the index is off. Refuse before any pin.
@@ -3361,7 +3382,7 @@ where
     match take_trailing_asof(method, params) {
         Ok((stripped, Some(hash))) => match query.pin_view(kind, Some(&hash)) {
             Ok(Some(view)) => {
-                let out = f(query, &stripped, Some(&view), true);
+                let out = reply(f(query, &stripped, Some(&view), true));
                 match view.still_live(query) {
                     Ok(true) => (out, Some(view)),
                     Ok(false) => (Err("asof not on chain".into()), None),
@@ -3371,14 +3392,14 @@ where
             Ok(None) => (Err("asof not on chain".into()), None),
             Err(e) => (Err(e.to_string()), None),
         },
-        Ok((stripped, None)) => match query.run_at_view(kind, |view| {
-            Ok::<_, rbitcoin_query::QueryError>(f(query, &stripped, Some(view), false))
-        }) {
-            Ok((view, inner)) => (inner, Some(view)),
-            Err(StoreError::NotFound) => (f(query, &stripped, None, false), None),
-            Err(StoreError::Stale(_)) => (Err("chain view moved".into()), None),
-            Err(e) => (Err(e.to_string()), None),
-        },
+        Ok((stripped, None)) => {
+            match query.run_at_view(kind, |view| f(query, &stripped, Some(view), false)) {
+                Ok((view, inner)) => (inner, Some(view)),
+                Err(StoreError::NotFound) => (reply(f(query, &stripped, None, false)), None),
+                Err(StoreError::Stale(_)) => (Err("chain view moved".into()), None),
+                Err(e) => (Err(e.to_string()), None),
+            }
+        }
         Err(e) => (Err(e), None),
     }
 }
@@ -3392,12 +3413,39 @@ fn method_reads_settled(method: &str) -> bool {
     )
 }
 
-/// The pool's settle generation moved since `settle0`: a connect,
-/// disconnect or reorg began or ended after the sample.
-fn settle_moved(mempool: Option<&MempoolHub>, settle0: Option<u64>) -> bool {
-    settle0
-        .zip(mempool)
-        .is_some_and(|(s, m)| m.pool_settle_gen() != s)
+/// A coin read's settle generation ([`rbitcoin_net::pool_settle`]), sampled
+/// before its view is pinned. [`Self::require`] is the read's
+/// [`rbitcoin_net::require_settled`], and a refusal sets `refused`, so the
+/// caller can pin again on a new sample.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ReadSettle<'a> {
+    gen: u64,
+    refused: Option<&'a std::cell::Cell<bool>>,
+}
+
+impl<'a> ReadSettle<'a> {
+    /// Waits out a hold, so it runs off the reactor and before the pin.
+    fn sample(mempool: Option<&MempoolHub>, refused: Option<&'a std::cell::Cell<bool>>) -> Self {
+        Self {
+            gen: rbitcoin_net::pool_settle(mempool),
+            refused,
+        }
+    }
+
+    fn require(self, mempool: Option<&MempoolHub>) -> Result<(), StoreError> {
+        let settled = rbitcoin_net::require_settled(mempool, self.gen);
+        if let (Err(_), Some(refused)) = (&settled, self.refused) {
+            refused.set(true);
+        }
+        settled
+    }
+
+    /// A connect, disconnect or reorg began or ended since the sample. While
+    /// the hold that refused a read is still on, a new sample is refused too.
+    fn moved(self, mempool: Option<&MempoolHub>) -> bool {
+        mempool.is_some_and(|m| m.pool_settle_gen() != self.gen)
+    }
 }
 
 #[doc(hidden)]
@@ -3613,7 +3661,7 @@ pub fn dispatch_pinned(
     conn: &mut ElectrumConn,
     pinned: Option<&ChainView>,
     is_asof: bool,
-    settle0: Option<u64>,
+    settle: Option<ReadSettle<'_>>,
 ) -> Result<Value, String> {
     // Held for the whole dispatch: the rebuild's wipe waits for it. A read a
     // fault, a rebuild step or an unlink batch overlapped is not an answer.
@@ -3633,26 +3681,29 @@ pub fn dispatch_pinned(
         }
     };
     let out = dispatch_method(
-        method, params, query, config, chain, mempool, conn, pinned, is_asof, settle0,
+        method, params, query, config, chain, mempool, conn, pinned, is_asof, settle,
     );
     settle_sh_dispatch(sh_guard, query, conn, out)
 }
 
-/// The settle generation a coin read checks. A caller that pinned a view
+/// The settle sample a coin read checks. A caller that pinned a view
 /// sampled it first ([`method_reads_settled`]); without a pin it is sampled
 /// here, before the read pins. A read at a named block (`is_asof` pinned, or
 /// a trailing `asof`) never meets the pool, so it does not wait out a hold
 /// and its `0` is never checked.
-fn read_settle(
-    settle0: Option<u64>,
+fn read_settle<'a>(
+    settle: Option<ReadSettle<'a>>,
     mempool: Option<&MempoolHub>,
     is_asof: bool,
     asof: bool,
-) -> u64 {
+) -> ReadSettle<'a> {
     if is_asof || asof {
-        return 0;
+        return ReadSettle {
+            gen: 0,
+            refused: None,
+        };
     }
-    settle0.unwrap_or_else(|| rbitcoin_net::pool_settle(mempool))
+    settle.unwrap_or_else(|| ReadSettle::sample(mempool, None))
 }
 
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
@@ -3666,9 +3717,9 @@ fn dispatch_method(
     conn: &mut ElectrumConn,
     pinned: Option<&ChainView>,
     is_asof: bool,
-    settle0: Option<u64>,
+    settle: Option<ReadSettle<'_>>,
 ) -> Result<Value, String> {
-    let settle0 = |asof: bool| read_settle(settle0, mempool, is_asof, asof);
+    let settle = |asof: bool| read_settle(settle, mempool, is_asof, asof);
     let protocol = conn.protocol.clone();
     let header_sub = &mut conn.header_sub;
     let sh_subs = &mut conn.sh_subs;
@@ -3774,7 +3825,7 @@ fn dispatch_method(
                 take_trailing_asof(method, params)?
             };
             let sh = param_scripthash(&params, 0)?;
-            let settle0 = settle0(asof.is_some());
+            let settle = settle(asof.is_some());
             let mut b = sh_at_view(
                 query,
                 pinned,
@@ -3804,7 +3855,7 @@ fn dispatch_method(
                 // A coin whose spend is re-entering the pool counts as
                 // confirmed and no delta takes it off.
                 if b.confirmed != 0 || b.unconfirmed != 0 {
-                    rbitcoin_net::require_settled(mempool, settle0).map_err(|e| e.to_string())?;
+                    settle.require(mempool).map_err(|e| e.to_string())?;
                 }
             }
             Ok(json!({"confirmed": b.confirmed, "unconfirmed": b.unconfirmed}))
@@ -3816,7 +3867,7 @@ fn dispatch_method(
                 take_trailing_asof(method, params)?
             };
             let sh = param_scripthash(&params, 0)?;
-            let settle0 = settle0(asof.is_some());
+            let settle = settle(asof.is_some());
             let u = sh_at_view(
                 query,
                 pinned,
@@ -3829,13 +3880,22 @@ fn dispatch_method(
                 },
                 |q, slot, view| {
                     crate::unspent::scripthash_utxos_with_mempool_slot_in(
-                        q, mempool, &sh, slot, view, settle0,
+                        q,
+                        mempool,
+                        &sh,
+                        slot,
+                        view,
+                        || settle.require(mempool),
                     )
                     .map_err(|e| e.to_string())
                 },
                 |q, slot| {
                     crate::unspent::scripthash_utxos_with_mempool_slot(
-                        q, mempool, &sh, slot, settle0,
+                        q,
+                        mempool,
+                        &sh,
+                        slot,
+                        || settle.require(mempool),
                     )
                     .map_err(|e| e.to_string())
                 },

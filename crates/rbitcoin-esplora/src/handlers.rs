@@ -1387,7 +1387,7 @@ pub fn utxo_response(
                 sh,
                 slot,
                 view,
-                settle0,
+                || crate::tx_json::require_settled(st.mempool.as_deref(), settle0),
             )
         },
         Vec::new(),

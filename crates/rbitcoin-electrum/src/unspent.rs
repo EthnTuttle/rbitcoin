@@ -9,52 +9,51 @@ use rbitcoin_store::script_hash;
 use std::sync::Arc;
 
 /// Confirmed SH UTXOs plus mempool funding, minus mempool spends (Electrum rules).
-/// A non-empty list is refused while the pool is not settled
-/// ([`rbitcoin_net::require_settled`]): a coin whose spend was disconnected
-/// and is not back in the mempool would read unspent. `settle0` is
-/// [`rbitcoin_net::pool_settle`], sampled before any view the read uses was
+/// A non-empty list is refused while the pool is not settled: a coin whose
+/// spend was disconnected and is not back in the mempool would read unspent.
+/// `settled` is that check, [`rbitcoin_net::require_settled`] against a
+/// [`rbitcoin_net::pool_settle`] sampled before any view the read uses was
 /// pinned.
 pub fn scripthash_utxos_with_mempool_slot(
     query: &Query,
     mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
-    settle0: u64,
+    settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
     let mut out = query.scripthash_listunspent_slot(sh, slot)?;
-    settled_overlay(&mut out, mempool, sh, settle0)?;
+    settled_overlay(&mut out, mempool, sh, settled)?;
     Ok(out)
 }
 
 /// Slot UTXOs at a caller-pinned view, then the same mempool overlay.
-/// `settle0` was sampled before `view` was pinned: a read that waited out a
-/// connect must pin the tip that connect left.
+/// `settled` checks a sample taken before `view` was pinned: a read that
+/// waited out a connect must pin the tip that connect left.
 pub fn scripthash_utxos_with_mempool_slot_in(
     query: &Query,
     mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
     view: &ChainView,
-    settle0: u64,
+    settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
     let mut out = query.scripthash_listunspent_slot_in(sh, slot, view)?;
-    settled_overlay(&mut out, mempool, sh, settle0)?;
+    settled_overlay(&mut out, mempool, sh, settled)?;
     Ok(out)
 }
 
-/// [`overlay_mempool_utxos`], then refuse a non-empty list the pool has not
-/// settled for since `settle0`.
+/// [`overlay_mempool_utxos`], then refuse a non-empty list `settled` refuses.
 fn settled_overlay(
     out: &mut Vec<ScriptHashUtxo>,
     mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
-    settle0: u64,
+    settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     overlay_mempool_utxos(out, mempool, sh);
     if out.is_empty() {
         return Ok(());
     }
-    rbitcoin_net::require_settled(mempool, settle0)
+    settled()
 }
 
 #[doc(hidden)]

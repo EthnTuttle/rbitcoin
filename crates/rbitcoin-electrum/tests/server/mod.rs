@@ -2379,6 +2379,47 @@ async fn balance_read_across_a_connect_answers_at_the_new_tip() {
         .call(1, "blockchain.scripthash.get_balance", json!([sh]))
         .await;
     assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
+    assert_eq!(bal["chain_tip_height"], 1, "{bal}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A reorg during a balance read kills its view and moves the settle
+/// generation. The read pins again only on a new sample: one more read, not
+/// first a re-read the stale sample refuses. A read with no tip move reads
+/// once (#2160).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
+    let mut pad = pool_pad().await;
+    pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0)]);
+    let mp = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        let hold = mp.template_hold();
+        let replaced = replace_block_1(q);
+        drop(hold);
+        replaced
+    });
+    let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    for _ in 0..2 {
+        let reads = Arc::clone(&reads);
+        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    let sh = pad.sh.clone();
+    for (id, reads_after) in [(1, 1), (2, 2)] {
+        let bal = pad
+            .call(id, "blockchain.scripthash.get_balance", json!([sh]))
+            .await;
+        assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
+        assert_eq!(bal["chain_tip_height"], 1, "{bal}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            reads_after,
+            "balance reads after the reorg"
+        );
+    }
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 

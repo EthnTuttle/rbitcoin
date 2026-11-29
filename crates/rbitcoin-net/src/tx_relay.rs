@@ -1818,8 +1818,8 @@ impl SettleGate {
             drop(self.wake.lock().unwrap_or_else(|e| e.into_inner()));
             self.settled.notify_all();
             rbitcoin_log::warn!(
-                "api: a read waited {max:?} for a block connect to settle and answered \
-                 \"chain view moved\"; reads during this hold no longer wait"
+                "api: a read waited {max:?} for a block connect to settle and gave up; reads \
+                 during this hold no longer wait"
             );
         }
         gen
@@ -1835,8 +1835,9 @@ pub struct SettleWaitMeter {
     /// Holds that outlasted the bound for a waiting read. Reads during such
     /// a hold after the first give-up do not wait.
     pub gave_up: crate::perf_meter::PerfCounter,
-    /// Reads [`require_settled`] refused: they waited past the bound, or a
-    /// tip move started during the read.
+    /// Settle checks [`require_settled`] refused: the read waited past the
+    /// bound, or a tip move started during it. A read that samples again and
+    /// retries counts each refused attempt, also when the retry answers.
     pub refused: crate::perf_meter::PerfCounter,
 }
 

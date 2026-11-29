@@ -193,8 +193,9 @@ pub fn render(status: &NodeStatus) -> String {
     );
     out.counter(
         "rbitcoin_api_settle_refused_total",
-        "Reads answered \"chain view moved\": the wait gave up, or the tip moved \
-         during the read.",
+        "Read attempts the settle check refused as \"chain view moved\": the wait \
+         gave up, or the tip moved during the read. A retried read counts each \
+         refused attempt.",
         settle.refused.total(),
     );
     if let Some(sv2) = status.sv2.get() {
