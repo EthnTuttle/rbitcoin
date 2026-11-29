@@ -4672,9 +4672,11 @@ pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32, byte_blocked: bo
     };
     let cap = matched.saturating_add(UNPROVEN_LEAD_BLOCKS);
     // An ask already on the wire has to stay open. A later reply is still
-    // consumed, including after the matched height moves.
+    // consumed, including after the matched height moves. Peers who missed
+    // the previous match can be asked for the new one.
     if st.header_walk.witness_lead.matched != Some(matched) {
         st.header_walk.witness_lead.matched = Some(matched);
+        st.header_walk.witness_lead.tried.clear();
     }
     let lead = &st.header_walk.witness_lead;
     if lead.owed.is_some() || lead.open.is_some() {

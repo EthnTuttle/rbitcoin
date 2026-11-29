@@ -7809,6 +7809,25 @@ fn an_open_witness_reply_still_counts_after_the_match_moves() {
 }
 
 #[test]
+fn a_new_match_asks_a_peer_that_missed_the_old_one() {
+    let (_dir, _hub, mut st, _rx2, _second, locator) = two_batches("unproven-witness-retry-match");
+    queue_witness_extension(&mut st, three_quarters(), false);
+    st.header_walk.witness_lead.owed = None;
+    st.header_walk.witness_lead.tried.insert(2);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "the same match does not ask a peer who already missed"
+    );
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    st.header_walk.witness_height = Some(1);
+    queue_witness_extension(&mut st, 1 + three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    assert_eq!(st.header_walk.witness_lead.locator, locator);
+    assert!(!st.header_walk.witness_lead.tried.contains(&2));
+}
+
+#[test]
 fn a_divergent_witness_reply_stays_off_the_walk() {
     let (_dir, hub, mut st, mut rx2, _second, locator_parent) =
         two_batches("unproven-witness-diverge");
