@@ -368,6 +368,11 @@ impl ConfirmFeed {
         self.lead_bounds_dirty.store(false, Ordering::Release);
     }
 
+    /// Class A bytes still allowed above the match. `None` once the lead has lifted.
+    pub fn unproven_bytes_left(&self) -> Option<u64> {
+        self.inner.lock().unwrap().lead_bytes_left
+    }
+
     /// Install the next unproven lead. A repeat of the lifted lead does not
     /// lock the feed. `None` means no cap, so the skip runs only once both
     /// caps are already clear. The same height cap, match, and allowance

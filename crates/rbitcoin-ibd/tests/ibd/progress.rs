@@ -500,7 +500,9 @@ fn work_under_the_minimum_is_a_percent_of_that_work() {
 
 #[test]
 fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
-    use rbitcoin_ibd::ibd::progress::{confirm_hold, ConfirmHoldView, UnprovenHold};
+    use rbitcoin_ibd::ibd::progress::{
+        confirm_hold, format_unproven_hold, ConfirmHoldView, UnprovenHold, UnprovenHoldWhy,
+    };
 
     let mut minimum = [0u8; 32];
     minimum[24] = 2;
@@ -513,6 +515,8 @@ fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
         headers: 120_000,
         work,
         minimum_work: minimum,
+        bytes_left: Some(1),
+        clock_refused: false,
     };
     assert_eq!(
         confirm_hold(&at_cap),
@@ -520,7 +524,8 @@ fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
             cap: 65_536,
             matched: 0,
             headers: 120_000,
-            work_pct: 50,
+            why: UnprovenHoldWhy::Work(50),
+            bytes: false,
         })
     );
     assert!(confirm_hold(&ConfirmHoldView {
@@ -538,20 +543,66 @@ fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
         ..at_cap
     })
     .is_none());
+    assert_eq!(
+        confirm_hold(&ConfirmHoldView {
+            tip: 1_000,
+            bytes_left: Some(0),
+            ..at_cap
+        }),
+        Some(UnprovenHold {
+            cap: 65_536,
+            matched: 0,
+            headers: 120_000,
+            why: UnprovenHoldWhy::Work(50),
+            bytes: true,
+        }),
+        "a spent byte lead holds confirm before the height cap"
+    );
+    assert!(
+        confirm_hold(&ConfirmHoldView {
+            tip: 0,
+            bytes_left: Some(0),
+            ..at_cap
+        })
+        .is_none(),
+        "nothing confirmed above the match is not a byte hold"
+    );
+    let clock = confirm_hold(&ConfirmHoldView {
+        clock_refused: true,
+        minimum_work: [0; 32],
+        ..at_cap
+    })
+    .expect("the height cap still holds");
+    assert_eq!(clock.why, UnprovenHoldWhy::Clock);
+    assert_eq!(
+        format_unproven_hold(&clock),
+        "ibd: confirm waiting on the unproven lead cap=65536 matched=0 headers=120000 clock behind"
+    );
+    let no_anchor = confirm_hold(&ConfirmHoldView {
+        minimum_work: [0; 32],
+        ..at_cap
+    })
+    .expect("the height cap still holds");
+    assert_eq!(no_anchor.why, UnprovenHoldWhy::NoAnchor);
+    assert!(
+        format_unproven_hold(&no_anchor).ends_with("no anchor"),
+        "a missing anchor is not finished work"
+    );
 }
 
 #[test]
 fn a_confirm_hold_is_logged_on_the_first_tick_and_then_every_thirty_seconds() {
     use rbitcoin_ibd::ibd::progress::{
         format_unproven_hold, log_progress_tick, ProgressPublished, StatusClock, StatusSnap,
-        UnprovenHold, UNPROVEN_HOLD_LOG,
+        UnprovenHold, UnprovenHoldWhy, UNPROVEN_HOLD_LOG,
     };
 
     let hold = UnprovenHold {
         cap: 65_536,
         matched: 0,
         headers: 120_000,
-        work_pct: 12,
+        why: UnprovenHoldWhy::Work(12),
+        bytes: false,
     };
     let t0 = Instant::now();
     let mut clock = StatusClock::new(65_536, t0);
@@ -589,7 +640,7 @@ fn a_confirm_hold_is_logged_on_the_first_tick_and_then_every_thirty_seconds() {
     let quiet = lead_lines();
     let later = UnprovenHold {
         headers: 200_000,
-        work_pct: 40,
+        why: UnprovenHoldWhy::Work(40),
         ..hold
     };
     snap.confirm_hold = Some(later);

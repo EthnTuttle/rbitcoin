@@ -469,7 +469,7 @@ Requires **tip mode** (`node: catch-up complete … tip tracking`). During IBD u
 | Line | Level | Category | Cadence | Use |
 |------|-------|----------|---------|-----|
 | `ibd: progress` | INFO | — | ~5s | Tip rate, `loadq`/`scriptq`/`writeq`, `txs=` (Class A create count), horizon, tip ETA, **`bq soft=n/win RAM=`** (in-RAM body queue; soft densify: under ~100 MiB free ahead, over that only ~1 min confirm window, at/over 1 GiB assign-stop holes within that window and not past fetched_hi) |
-| `ibd: confirm waiting on the unproven lead` | INFO | — | ~30s while the tip sits on the cap | Cap height, matched height, header-walk height, and walk work as a percent of minimum chain work |
+| `ibd: confirm waiting on the unproven lead` | INFO | — | ~30s while confirm is held | Cap height, matched height, header-walk height, and either walk work as a percent of minimum chain work, `clock behind`, or `no anchor`. `bytes` means the byte lead stopped confirm before the height cap |
 | `ibd: perf {json}` | DEBUG | `ibd` | ~5s | Compact headline: `dominant`, confirm pace, queues, BQ/hole/peers, `load`/`script`/`write`, `class_c`, `tip_flush_wait`, `spend`, RSS |
 | `ibd: perf_full {json}` | DEBUG | `ibd` | ~30s or slow | Full `IbdPerfSample`: every retained stage timer, RSS split, `work`/`owned`/`conf_pipe`. Zeros are included; `load_ms` is pin+assemble only |
 | `store: spend delta gen=` | INFO | — | per checkpoint | Compact checkpoint summary: `gen`, `since_ms`, new/dense bytes, carried, segments, written, `notes_ram`, `total_ms` |

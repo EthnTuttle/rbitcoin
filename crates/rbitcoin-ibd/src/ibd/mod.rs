@@ -528,10 +528,22 @@ impl Drop for PeerBookSession {
 }
 
 #[doc(hidden)]
-pub fn publish_status_snap(st: &IbdWorkState, hub: &ChainHub, board: &StatusBoard) {
+pub fn publish_status_snap(
+    st: &IbdWorkState,
+    hub: &ChainHub,
+    board: &StatusBoard,
+    bytes_left: Option<u64>,
+) {
     let headers = header_walk::header_status_view(st, hub);
     let peers = st.slots.iter().filter(|s| s.alive).count();
-    let bounds = header_walk::unproven_offer_bounds(st);
+    let height_limit = header_walk::unproven_confirm_limit(st);
+    let matched = height_limit
+        .map(|_| {
+            st.header_walk
+                .witness_height
+                .unwrap_or(st.header_walk.base_height)
+        })
+        .unwrap_or(0);
     let minimum_work = hub
         .milestone
         .anchor
@@ -549,12 +561,14 @@ pub fn publish_status_snap(st: &IbdWorkState, hub: &ChainHub, board: &StatusBoar
         header_walk: headers.walk,
         header_quiet: headers.quiet,
         confirm_hold: progress::confirm_hold(&progress::ConfirmHoldView {
-            height_limit: bounds.height_limit,
-            matched: bounds.lead_from,
+            height_limit,
+            matched,
             tip: hub.tip_height().unwrap_or(0),
             headers: headers.height,
             work: st.header_walk.tip_work(),
             minimum_work,
+            bytes_left,
+            clock_refused: st.header_walk.clock_refused,
         }),
     });
 }
@@ -1009,7 +1023,11 @@ pub async fn ibd_cancellable(
                 hub.clear_header_inv_challenge();
             }
             header_walk::probe_unprobed_peer(st, hub.as_ref());
-            header_walk::queue_witness_extension(st, hub.tip_height().unwrap_or(0));
+            header_walk::queue_witness_extension(
+                st,
+                hub.tip_height().unwrap_or(0),
+                confirm_feed.unproven_bytes_left(),
+            );
             let challenge_due = header_walk::inv_challenge_due(st);
             if cadence.headers_due(now_cadence, path_empty, challenge_due) {
                 let live = st.ordered_set.len();
@@ -1390,7 +1408,12 @@ pub async fn ibd_cancellable(
                     AllPeersDead::WaitRedial => {}
                 }
             }
-            publish_status_snap(st, hub.as_ref(), &status_board);
+            publish_status_snap(
+                st,
+                hub.as_ref(),
+                &status_board,
+                confirm_feed.unproven_bytes_left(),
+            );
             if let Some(p) = st.perms.as_ref() {
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));
             }

@@ -4615,6 +4615,17 @@ pub struct UnprovenOfferBounds {
     pub bytes_left: Option<u64>,
 }
 
+fn unproven_matched(st: &IbdWorkState) -> Option<u32> {
+    if !st.header_walk.origin || st.header_walk.proven {
+        return None;
+    }
+    Some(
+        st.header_walk
+            .witness_height
+            .unwrap_or(st.header_walk.base_height),
+    )
+}
+
 /// Height and byte bounds for the next confirm offer.
 ///
 /// The height cap is always the matched height plus [`UNPROVEN_LEAD_BLOCKS`].
@@ -4623,17 +4634,13 @@ pub struct UnprovenOfferBounds {
 /// installs this allowance again.
 #[doc(hidden)]
 pub fn unproven_offer_bounds(st: &IbdWorkState) -> UnprovenOfferBounds {
-    if !st.header_walk.origin || st.header_walk.proven {
+    let Some(matched) = unproven_matched(st) else {
         return UnprovenOfferBounds {
             height_limit: None,
             lead_from: 0,
             bytes_left: None,
         };
-    }
-    let matched = st
-        .header_walk
-        .witness_height
-        .unwrap_or(st.header_walk.base_height);
+    };
     let spent = class_a_above_match(&st.header_walk);
     UnprovenOfferBounds {
         height_limit: Some(matched.saturating_add(UNPROVEN_LEAD_BLOCKS)),
@@ -4646,22 +4653,23 @@ pub fn unproven_offer_bounds(st: &IbdWorkState) -> UnprovenOfferBounds {
 /// `None` once the walk has proved work: the lead has lifted.
 #[doc(hidden)]
 pub fn unproven_confirm_limit(st: &IbdWorkState) -> Option<u32> {
-    unproven_offer_bounds(st).height_limit
+    unproven_matched(st).map(|matched| matched.saturating_add(UNPROVEN_LEAD_BLOCKS))
 }
 
-/// Queue one checkpoint replay when confirm is 75% through the current lead.
+/// Queue one checkpoint replay when confirm is 75% through the current lead,
+/// or when the byte lead is already spent.
 ///
-/// `tip` is the confirmed height. The reply is not a walk batch. A match
-/// moves the witness to the checkpoint at the current cap, and the next cap
-/// is that height plus another [`UNPROVEN_LEAD_BLOCKS`].
+/// `tip` is the confirmed height. `bytes_left` is the remainder already
+/// installed on the confirm feed. The reply is not a walk batch. A match
+/// moves the witness to the checkpoint the reply passes through, and the next
+/// cap is that height plus another [`UNPROVEN_LEAD_BLOCKS`].
 #[doc(hidden)]
-pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32) {
-    let bounds = unproven_offer_bounds(st);
-    let Some(cap) = bounds.height_limit else {
+pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32, bytes_left: Option<u64>) {
+    let Some(matched) = unproven_matched(st) else {
         st.header_walk.witness_lead = WitnessLead::default();
         return;
     };
-    let matched = bounds.lead_from;
+    let cap = matched.saturating_add(UNPROVEN_LEAD_BLOCKS);
     if st.header_walk.witness_lead.matched != Some(matched) {
         st.header_walk.witness_lead = WitnessLead {
             matched: Some(matched),
@@ -4672,12 +4680,15 @@ pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32) {
     if lead.owed.is_some() || lead.open.is_some() {
         return;
     }
-    if tip.saturating_sub(matched).saturating_mul(4) < UNPROVEN_LEAD_BLOCKS.saturating_mul(3) {
+    let height_due =
+        tip.saturating_sub(matched).saturating_mul(4) >= UNPROVEN_LEAD_BLOCKS.saturating_mul(3);
+    let bytes_due = bytes_left == Some(0) && tip > matched;
+    if !height_due && !bytes_due {
         return;
     }
     // No full window yet, or every free peer is busy. The next poll tries again.
     // A peer whose reply missed stays in `tried` for this lead.
-    let Some((target, locator)) = witness_window(&st.header_walk, matched, cap) else {
+    let Some((target, locator)) = witness_window(st, matched, cap) else {
         return;
     };
     let tried = st.header_walk.witness_lead.tried.clone();
@@ -4690,10 +4701,19 @@ pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32) {
     lead.owed = Some(peer);
 }
 
-/// Highest checkpoint at or below the cap whose previous checkpoint is exactly
-/// one full headers reply below it. A shorter gap cannot raise the witness:
-/// the reply has to be 2,000 headers.
-fn witness_window(walk: &HeaderWalk, matched: u32, cap: u32) -> Option<(u32, BlockHash)> {
+/// Highest checkpoint a full reply can prove.
+///
+/// Prefer one at or below the cap whose previous checkpoint is exactly 2,000
+/// headers below it. After a restart the stored headers have no checkpoint,
+/// so the next one the walk adds sits above the cap. Use that checkpoint when
+/// the header 2,000 below it is still inside the lead and [`height_of`] can
+/// see its hash. A locator above the cap is not a window.
+fn witness_window(st: &IbdWorkState, matched: u32, cap: u32) -> Option<(u32, BlockHash)> {
+    aligned_witness_window(&st.header_walk, matched, cap)
+        .or_else(|| replay_witness_window(st, matched, cap))
+}
+
+fn aligned_witness_window(walk: &HeaderWalk, matched: u32, cap: u32) -> Option<(u32, BlockHash)> {
     let full = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
     let checkpoints = &walk.checkpoints;
     let mut best = None;
@@ -4716,6 +4736,54 @@ fn witness_window(walk: &HeaderWalk, matched: u32, cap: u32) -> Option<(u32, Blo
         best = Some((target.height, prev_hash));
     }
     best
+}
+
+/// Lowest checkpoint whose locator is inside the lead. The reply still has to
+/// be 2,000 headers, so the locator is that far below the checkpoint even
+/// when the checkpoint itself is above the cap.
+fn replay_witness_window(st: &IbdWorkState, matched: u32, cap: u32) -> Option<(u32, BlockHash)> {
+    let full = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
+    let mut best: Option<(u32, BlockHash)> = None;
+    for target in &st.header_walk.checkpoints {
+        if target.supplied_by.is_none() {
+            continue;
+        }
+        let Some(locator_height) = target.height.checked_sub(full) else {
+            continue;
+        };
+        if locator_height <= matched || locator_height > cap {
+            continue;
+        }
+        let Some(hash) = witness_locator_hash(st, locator_height) else {
+            continue;
+        };
+        if best.is_none_or(|(height, _)| target.height < height) {
+            best = Some((target.height, hash));
+        }
+    }
+    best
+}
+
+/// Hash at `height` that [`height_of`] can resolve. `height_to_hash` alone is
+/// not enough: a reply's start height is read from `hash_height`, the walk
+/// tip, a checkpoint, or the base.
+fn witness_locator_hash(st: &IbdWorkState, height: u32) -> Option<BlockHash> {
+    let walk = &st.header_walk;
+    if walk.tip.height == height {
+        if let Some(hash) = walk.tip.hash {
+            return Some(hash);
+        }
+    }
+    if let Some(checkpoint) = walk.checkpoints.iter().find(|c| c.height == height) {
+        return Some(checkpoint.hash);
+    }
+    if walk.base_height == height {
+        if let Some(hash) = walk.base_hash {
+            return Some(hash);
+        }
+    }
+    let hash = st.height_to_hash.get(&height).copied()?;
+    (st.hash_height.get(&hash) == Some(&height)).then_some(hash)
 }
 
 fn witness_peer(st: &IbdWorkState, target: u32, tried: &HashSet<usize>) -> Option<usize> {

@@ -411,13 +411,26 @@ pub struct StatusSnap {
     pub confirm_hold: Option<UnprovenHold>,
 }
 
-/// Confirm is sitting on the unproven-lead cap.
+/// Why the hold line names the clock, a missing anchor, or a work percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnprovenHoldWhy {
+    /// Walk work as a percent of minimum chain work.
+    Work(u32),
+    /// The walk was refused because the clock is behind the median time.
+    Clock,
+    /// No milestone anchor, so the percent is not chain work.
+    NoAnchor,
+}
+
+/// Confirm is sitting on the unproven lead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnprovenHold {
     pub cap: u32,
     pub matched: u32,
     pub headers: u32,
-    pub work_pct: u32,
+    pub why: UnprovenHoldWhy,
+    /// The next body does not fit in the byte lead, and the tip is still under `cap`.
+    pub bytes: bool,
 }
 
 /// How often the status thread repeats the unproven-lead hold line.
@@ -434,20 +447,38 @@ pub struct ConfirmHoldView {
     pub headers: u32,
     pub work: [u8; 32],
     pub minimum_work: [u8; 32],
+    /// Installed Class A remainder above the match. `Some(0)` is the byte cap.
+    pub bytes_left: Option<u64>,
+    /// `refuse_walk_clock` left the walk unproved.
+    pub clock_refused: bool,
 }
 
-/// `Some` when confirm cannot pass `height_limit` and the header walk is taller.
+/// `Some` when the header walk is taller and confirm is stopped by the height
+/// cap or by a spent byte lead.
 #[doc(hidden)]
 pub fn confirm_hold(view: &ConfirmHoldView) -> Option<UnprovenHold> {
     let cap = view.height_limit?;
-    if view.tip < cap || view.headers <= view.tip {
+    if view.headers <= view.tip {
         return None;
     }
+    let at_height = view.tip >= cap;
+    let at_bytes = view.bytes_left == Some(0) && view.tip > view.matched;
+    if !at_height && !at_bytes {
+        return None;
+    }
+    let why = if view.clock_refused {
+        UnprovenHoldWhy::Clock
+    } else if view.minimum_work == [0; 32] {
+        UnprovenHoldWhy::NoAnchor
+    } else {
+        UnprovenHoldWhy::Work(work_toward_minimum(&view.work, &view.minimum_work))
+    };
     Some(UnprovenHold {
         cap,
         matched: view.matched,
         headers: view.headers,
-        work_pct: work_toward_minimum(&view.work, &view.minimum_work),
+        why,
+        bytes: at_bytes && !at_height,
     })
 }
 
@@ -473,9 +504,15 @@ fn u64_window(bytes: &[u8; 32], start: usize) -> u64 {
 
 #[doc(hidden)]
 pub fn format_unproven_hold(hold: &UnprovenHold) -> String {
+    let why = match hold.why {
+        UnprovenHoldWhy::Work(pct) => format!("work={pct}% of minimum"),
+        UnprovenHoldWhy::Clock => "clock behind".to_string(),
+        UnprovenHoldWhy::NoAnchor => "no anchor".to_string(),
+    };
+    let bytes = if hold.bytes { " bytes" } else { "" };
     format!(
-        "ibd: confirm waiting on the unproven lead cap={} matched={} headers={} work={}% of minimum",
-        hold.cap, hold.matched, hold.headers, hold.work_pct
+        "ibd: confirm waiting on the unproven lead cap={} matched={} headers={}{bytes} {why}",
+        hold.cap, hold.matched, hold.headers
     )
 }
 
