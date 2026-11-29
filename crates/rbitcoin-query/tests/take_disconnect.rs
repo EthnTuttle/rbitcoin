@@ -33,19 +33,27 @@ fn take_disconnect_reports_the_lowest_unseen_height() {
 }
 
 /// A poller that missed more rising disconnects than the record keeps drops
-/// from 0. A long reorg steps down, so a poller that missed all of it still
-/// gets its lowest height.
+/// from 0. The record holds the last 16 here, generations 49 to 64 at
+/// heights 148 to 163. A long reorg steps down, and repeats at one height
+/// take one slot, so a poller that missed all of either gets its lowest
+/// height.
 #[test]
 fn take_disconnect_drops_from_zero_past_the_record() {
     let (_dir, q) = tiny_query();
-    let mut late = 0;
     for h in 100..164 {
         q.note_disconnect_height(h);
     }
+    for (from, want) in [(0, 0), (47, 0), (48, 148)] {
+        let mut seen = from;
+        assert_eq!(drain(&q, &mut seen), [(64, want)], "from {from}");
+    }
     let mut caught_up = 64;
-    assert_eq!(drain(&q, &mut late), [(64, 0)]);
     for h in (36..100).rev() {
         q.note_disconnect_height(h);
     }
     assert_eq!(drain(&q, &mut caught_up), [(128, 36)]);
+    for _ in 0..20 {
+        q.note_disconnect_height(36);
+    }
+    assert_eq!(drain(&q, &mut caught_up), [(148, 36)]);
 }

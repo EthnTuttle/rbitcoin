@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-/// Disconnects kept. Only one higher than every later disconnect takes a
+/// Disconnects kept. Only one lower than every later disconnect keeps a
 /// slot, so a reorg that steps down keeps one.
 const KEEP: usize = 16;
 
