@@ -4,11 +4,15 @@
 # rebuild them. When the source hash matches the stamp saved with the
 # cache, touch the tree so cargo keeps it. A different hash leaves the
 # old times in place and cargo rebuilds.
+#
+# The stamp is target/dev/CACHEDIR.TAG. The pinned rust-cache post step
+# deletes every other file in that directory before upload, and a full
+# cache hit does not upload again. The tag is the one root file it keeps.
 set -euo pipefail
 
 root="${RBTC_FRESHEN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 target="${RBTC_FRESHEN_TARGET:-$root/target/dev}"
-stamp="$target/.workspace-src.sha"
+stamp="$target/CACHEDIR.TAG"
 
 source_hash() {
   local src="" list

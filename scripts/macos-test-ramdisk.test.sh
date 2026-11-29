@@ -67,7 +67,7 @@ assert_ok "macos-test caches workspace crates under a new key" bash -c '
   set -euo pipefail
   job=$1
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+cache-workspace-crates: \"true\"$"
-  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+prefix-key: v1-ws$"
+  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+prefix-key: v2-ws$"
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+run: \\./scripts/macos-test-freshen\\.sh$"
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+run: \\./scripts/macos-test-freshen\\.sh save$"
 ' _ "$(macos_test_job)"
@@ -86,6 +86,12 @@ assert_ok "a matching source stamp freshens artifacts and a change does not" bas
   touch -d "@0" "$old" "$ref"
   export RBTC_FRESHEN_ROOT="$root" RBTC_FRESHEN_TARGET="$root/target/dev"
   bash "$script" save
+  # The pinned rust-cache deletes every target-root file except CACHEDIR.TAG
+  # before it uploads. A stamp under any other name does not come back.
+  printf 'drop\n' >"$root/target/dev/.workspace-src.sha"
+  find "$root/target/dev" -maxdepth 1 -type f ! -name CACHEDIR.TAG -delete
+  test -f "$root/target/dev/CACHEDIR.TAG"
+  test ! -f "$root/target/dev/.workspace-src.sha"
   bash "$script"
   find "$old" -newer "$ref" | grep -q .
   printf "fn x() { let _ = 1; }\n" >"$root/crates/pkg/lib.rs"
