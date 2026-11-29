@@ -7810,6 +7810,50 @@ fn a_divergent_witness_reply_stays_off_the_walk() {
 }
 
 #[test]
+fn a_busy_witness_peer_is_asked_once_its_probe_ends() {
+    let (_dir, _hub, mut st, _rx2, _second, _locator) = two_batches("unproven-witness-busy");
+    st.header_walk.probe_open = Some(2);
+    queue_witness_extension(&mut st, three_quarters());
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    st.header_walk.probe_open = None;
+    queue_witness_extension(&mut st, three_quarters());
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+}
+
+#[test]
+fn a_short_checkpoint_gap_is_not_a_witness_ask() {
+    let (_dir, _hub, mut st, _rx2, _second, _locator) = two_batches("unproven-witness-gap");
+    for (i, checkpoint) in st.header_walk.checkpoints.iter_mut().enumerate() {
+        checkpoint.height = 50 + i as u32;
+    }
+    queue_witness_extension(&mut st, three_quarters());
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    let prev = st.header_walk.checkpoints.len() - 2;
+    let prev_h = st.header_walk.checkpoints[prev].height;
+    st.header_walk.checkpoints.last_mut().unwrap().height =
+        prev_h + rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
+    queue_witness_extension(&mut st, three_quarters());
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+}
+
+#[test]
+fn a_witness_reply_from_another_checkpoint_does_not_move_the_lead() {
+    let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-other");
+    let tip = st.header_walk.tip_hash();
+    let gen = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
+    queue_witness_extension(&mut st, three_quarters());
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    let earlier = headers_after(gen, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 8);
+    apply(&mut st, &hub, 2, earlier);
+    assert!(st.header_walk.witness_height.is_none());
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    queue_witness_extension(&mut st, three_quarters());
+    assert!(st.header_walk.witness_lead.owed.is_none());
+}
+
+#[test]
 fn a_proved_walk_does_not_take_a_new_match() {
     let (_dir, hub, mut st, gen) = opened("unproven-proved-witness", true);
     let (s2, rx2) = slot(2);

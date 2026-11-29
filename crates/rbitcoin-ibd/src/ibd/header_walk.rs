@@ -765,8 +765,8 @@ pub struct WitnessLead {
     pub owed: Option<usize>,
     /// Ask already sent.
     pub open: Option<usize>,
-    tried: HashSet<usize>,
-    exhausted: bool,
+    /// Peers whose reply for this lead did not reach the target.
+    pub tried: HashSet<usize>,
 }
 
 impl Default for WitnessLead {
@@ -778,7 +778,6 @@ impl Default for WitnessLead {
             owed: None,
             open: None,
             tried: HashSet::new(),
-            exhausted: false,
         }
     }
 }
@@ -4670,19 +4669,19 @@ pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32) {
         };
     }
     let lead = &st.header_walk.witness_lead;
-    if lead.owed.is_some() || lead.open.is_some() || lead.exhausted {
+    if lead.owed.is_some() || lead.open.is_some() {
         return;
     }
     if tip.saturating_sub(matched).saturating_mul(4) < UNPROVEN_LEAD_BLOCKS.saturating_mul(3) {
         return;
     }
+    // No full window yet, or every free peer is busy. The next poll tries again.
+    // A peer whose reply missed stays in `tried` for this lead.
     let Some((target, locator)) = witness_window(&st.header_walk, matched, cap) else {
-        st.header_walk.witness_lead.exhausted = true;
         return;
     };
     let tried = st.header_walk.witness_lead.tried.clone();
     let Some(peer) = witness_peer(st, target, &tried) else {
-        st.header_walk.witness_lead.exhausted = true;
         return;
     };
     let lead = &mut st.header_walk.witness_lead;
@@ -4691,29 +4690,32 @@ pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32) {
     lead.owed = Some(peer);
 }
 
-/// Highest checkpoint at or below the cap, named by the checkpoint before it.
+/// Highest checkpoint at or below the cap whose previous checkpoint is exactly
+/// one full headers reply below it. A shorter gap cannot raise the witness:
+/// the reply has to be 2,000 headers.
 fn witness_window(walk: &HeaderWalk, matched: u32, cap: u32) -> Option<(u32, BlockHash)> {
+    let full = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
     let checkpoints = &walk.checkpoints;
-    let mut target_i = None;
-    for (i, checkpoint) in checkpoints.iter().enumerate() {
-        if checkpoint.height > matched && checkpoint.height <= cap {
-            target_i = Some(i);
+    let mut best = None;
+    for (i, target) in checkpoints.iter().enumerate() {
+        if target.height <= matched || target.height > cap || target.supplied_by.is_none() {
+            continue;
         }
+        let (prev_height, prev_hash) =
+            if let Some(prev) = i.checked_sub(1).and_then(|j| checkpoints.get(j)) {
+                (prev.height, prev.hash)
+            } else {
+                let Some(hash) = walk.base_hash else {
+                    continue;
+                };
+                (walk.base_height, hash)
+            };
+        if target.height.saturating_sub(prev_height) != full {
+            continue;
+        }
+        best = Some((target.height, prev_hash));
     }
-    let i = target_i?;
-    let target = &checkpoints[i];
-    let (prev_height, prev_hash) =
-        if let Some(prev) = i.checked_sub(1).and_then(|j| checkpoints.get(j)) {
-            (prev.height, prev.hash)
-        } else {
-            (walk.base_height, walk.base_hash?)
-        };
-    let gap = target.height.saturating_sub(prev_height);
-    if gap == 0 || gap > rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32 {
-        return None;
-    }
-    target.supplied_by?;
-    Some((target.height, prev_hash))
+    best
 }
 
 fn witness_peer(st: &IbdWorkState, target: u32, tried: &HashSet<usize>) -> Option<usize> {
@@ -4768,14 +4770,21 @@ pub fn answer_witness_ask(
     let _ = take_asked_tip(st, peer);
     let _ = take_header_ask(st, peer);
     let matched = st.header_walk.witness_lead.matched;
+    let locator = st.header_walk.witness_lead.locator;
+    let target = st.header_walk.witness_lead.target;
     st.header_walk.witness_lead.open = None;
-    let linked = pow_linked(headers);
-    note_header_witness(st, hub, peer, HeaderAsk::InWindow, headers, linked);
-    let raised = st
+    let starts_at_locator = headers
+        .first()
+        .is_some_and(|hdr| hdr.prev_blockhash == locator);
+    if starts_at_locator {
+        let linked = pow_linked(headers);
+        note_header_witness(st, hub, peer, HeaderAsk::InWindow, headers, linked);
+    }
+    let reached = st
         .header_walk
         .witness_height
-        .is_some_and(|height| matched.is_none_or(|start| height > start));
-    if raised {
+        .is_some_and(|height| height >= target && matched.is_none_or(|start| height > start));
+    if reached {
         st.header_walk.witness_lead.retire();
     } else {
         st.header_walk.witness_lead.tried.insert(peer);
