@@ -284,8 +284,9 @@ Linux libc backend for `rbitcoin-store` and `rbitcoin-query`
 (`RBITCOIN_IO=pread`), then `cargo check --release` and `cargo doc`.
 `toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`
 on the channel in [`rust-forward.toml`](./rust-forward.toml). `pread-release`,
-`toolchains`, and `nixos-module-eval` start with `coverage`, after `qc` and
-`test`. The module eval does not gate `coverage`. It is not a Protected
+`toolchains`, and `nixos-module-eval` wait for `qc` only. They read no suite
+artifact. `coverage` still waits for `qc` and `test`. The module eval does
+not gate `coverage`. It is not a Protected
 status check until the ruleset names `nixos-module-eval`. `macos-test` runs
 the workspace suite on `macos-26` with `--features skip-flushes`. It starts
 with the other jobs, not after `qc` and `test`. It is not a Protected status check until the ruleset names

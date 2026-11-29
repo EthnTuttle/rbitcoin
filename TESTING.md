@@ -59,15 +59,15 @@ meshes are the **`overlay-functional`** labeled / nightly / ship job
 `cargo test`.
 
 The Linux `pread-release` job runs the same store and query suites with
-`RBITCOIN_IO=pread` after `qc` and `test`, in parallel with `coverage`.
+`RBITCOIN_IO=pread` after `qc`. It reads no suite artifact.
 The `test` job does not set `RBITCOIN_IO`, so it stays on io_uring.
 `pread-release` is Actions-only. It is not part of the local gate list.
 It also runs `cargo check --release` and `cargo doc`.
-`toolchains` is the same wait: `cargo check --workspace --all-targets`
+`toolchains` waits for `qc` only: `cargo check --workspace --all-targets`
 on the channel in `rust-forward.toml`, beside `pread-release`, after the fuzz-run
 dry-run contract. Product builds stay on rustc 1.95. It is not part of the
 local gate list. Those three steps left `qc` so that `qc` stays shorter than
-`test`. Neither job runs longer than `coverage`.
+`test`. `coverage` still waits for the suite.
 
 When adding or folding a pin:
 

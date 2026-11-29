@@ -93,6 +93,14 @@ assert_ok "required test job does not run a second plain workspace suite" \
   bash -c '! awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "cargo test --workspace"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "coverage job checks the lcov and does not re-run the suite" \
   bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_TESTS: \"1\""' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "coverage job still waits for the suite lcov" \
+  bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc, test\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "pread-release waits for qc only" \
+  bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "toolchains waits for qc only" \
+  bash -c 'awk "/^  toolchains:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "nixos-module-eval waits for qc only" \
+  bash -c 'awk "/^  nixos-module-eval:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "required test job classifies the write probe" \
   bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "scripts/write-probe-classify.py"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "ci still pins the bench scripthash" \
