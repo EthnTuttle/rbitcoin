@@ -441,3 +441,78 @@ fn a_failed_footer_write_keeps_its_attempted_end_possible() {
         classify(&path, 0, 5000, &[0; 10], true, 0, WriteKind::Payload);
     assert_eq!((class, durable), (None, 4096));
 }
+
+const PROBE_CHILD: &str = "WRITE_PROBE_CHILD";
+
+/// Resolving a stack to names is the probe's cost. One call instruction
+/// is resolved once per class. The child owns `WRITE_PROBE_OUT`; the
+/// suite process never sets it.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple",))]
+#[test]
+fn a_repeated_stack_is_symbolicated_once() {
+    if std::env::var_os(PROBE_CHILD).is_some() {
+        repeated_stack_in_child();
+        return;
+    }
+    let dir = TempDir::labeled("write-probe-symbol").unwrap();
+    let log_path = dir.path().join("probe.log");
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "write_probe::a_repeated_stack_is_symbolicated_once",
+            "--test-threads=1",
+        ])
+        .env(PROBE_CHILD, "1")
+        .env("WRITE_PROBE_OUT", &log_path)
+        .output()
+        .expect("child test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Both classes go through one `log` call. Two source lines are two
+/// stacks: `backtrace` records the return address.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple",))]
+fn repeated_stack_in_child() {
+    let out = std::env::var_os("WRITE_PROBE_OUT").expect("WRITE_PROBE_OUT");
+    let path = Path::new(&out)
+        .parent()
+        .expect("probe log directory")
+        .join("table");
+    let before = rbitcoin_store::write_probe::symbolication_count();
+    let mut counts = [0u64; 3];
+    for (i, class) in ["MULTI_SECTOR", "MULTI_SECTOR", "LEN_BEFORE_SYNC"]
+        .into_iter()
+        .enumerate()
+    {
+        rbitcoin_store::write_probe::log(class, &path, 0, 0, 8);
+        counts[i] = rbitcoin_store::write_probe::symbolication_count();
+    }
+    assert_eq!(
+        counts[0],
+        before + 1,
+        "one call site resolves its stack once"
+    );
+    assert_eq!(
+        counts[1], counts[0],
+        "the same instruction and class resolve once"
+    );
+    assert_eq!(
+        counts[2],
+        counts[1] + 1,
+        "a different class from that same instruction is its own entry"
+    );
+    let text = std::fs::read_to_string(&out).expect("probe log");
+    assert!(
+        text.contains("PROBE MULTI_SECTOR"),
+        "log missing MULTI_SECTOR: {text}"
+    );
+    assert!(
+        text.contains("PROBE LEN_BEFORE_SYNC"),
+        "log missing LEN_BEFORE_SYNC: {text}"
+    );
+}

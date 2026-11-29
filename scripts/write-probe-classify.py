@@ -106,7 +106,9 @@ def main():
         counts[cls] = counts.get(cls, 0) + 1
         if cls in SAFE:
             continue
-        frames = " ".join(e)
+        # llvm-cov demangles a generic as `<Type>::method`. The reviewed
+        # frames are `Type::method`.
+        frames = " ".join(e).replace(">::", "::")
         for rc, rf, rr, why in RULES:
             if re.fullmatch(rc, cls) and re.search(rf, path) and re.search(rr, frames):
                 reasons[why] = reasons.get(why, 0) + 1
