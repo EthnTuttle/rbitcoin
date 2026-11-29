@@ -249,8 +249,11 @@ async fn trickled_response_write_survives_a_lower_minimum_rate() {
 
 /// A keep-alive connection starts a new budget at each response. Three
 /// responses that each stall less than the grace are served; a budget that
-/// carried the stalls over would close the second one.
-#[tokio::test]
+/// carried the stalls over would close the second one. The pipe is in memory
+/// and every wait is a tokio timer, so the clock is paused: each response
+/// stalls exactly the client's 300 ms, and the 64-byte writes after it add
+/// no time a slow runner could push past the grace.
+#[tokio::test(start_paused = true)]
 async fn response_budget_restarts_on_each_keep_alive_response() {
     const BODY: usize = 128 * 1024;
     let (server, mut client) = tokio::io::duplex(64);
