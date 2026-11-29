@@ -1504,7 +1504,7 @@ impl Store {
         mode: crate::IdxBodyMode,
     ) -> Result<(), StoreError> {
         self.txs.fill_txout_job_ranges(jobs)?;
-        crate::run_idx_body_pipeline(&self.txs.body, jobs, mode).map(|_| ())
+        crate::run_idx_body_pipeline(&self.txs.body, jobs, mode, self.datadir_hdd()).map(|_| ())
     }
 
     pub fn idx_seqsigwit_pipeline(
@@ -1513,7 +1513,8 @@ impl Store {
         mode: crate::IdxBodyMode,
     ) -> Result<(), StoreError> {
         self.txs.fill_seqsigwit_job_ranges(jobs)?;
-        crate::run_idx_body_pipeline(&self.txs.seqsigwit, jobs, mode).map(|_| ())
+        crate::run_idx_body_pipeline(&self.txs.seqsigwit, jobs, mode, self.datadir_hdd())
+            .map(|_| ())
     }
 
     /// Bulk 8-byte spender meta at absolute `spent.body` offsets.

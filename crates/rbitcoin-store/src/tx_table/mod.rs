@@ -2513,6 +2513,7 @@ impl TxTable {
             &mut jobs,
             BodyMode::Outs,
             crate::io_backend::read_io_backend(),
+            self.datadir_hdd(),
         )?;
         let body_ns = t_body.elapsed().as_nanos() as u64;
         let secret = self.store_secret();
