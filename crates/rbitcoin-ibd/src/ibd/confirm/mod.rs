@@ -228,6 +228,10 @@ pub struct ConfirmFeed {
     /// A reservation was released or cleared since the last install.
     /// The next identical allowance still has to recompute the remainder.
     lead_bounds_dirty: AtomicBool,
+    /// The last lookup wave stopped because the next body did not fit in
+    /// `lead_bytes_left`. The remainder stays positive. A fresh allowance
+    /// clears it until lookup tries that body again.
+    lead_byte_short: AtomicBool,
 }
 
 pub struct ConfirmFeedInner {
@@ -305,6 +309,7 @@ impl ConfirmFeed {
             byte_capped: AtomicBool::new(false),
             lead_bounds: std::sync::Mutex::new(None),
             lead_bounds_dirty: AtomicBool::new(false),
+            lead_byte_short: AtomicBool::new(false),
         }
     }
 
@@ -360,12 +365,28 @@ impl ConfirmFeed {
             .store(g.height_limit.is_some(), Ordering::Release);
         self.byte_capped
             .store(g.lead_bytes_left.is_some(), Ordering::Release);
+        self.lead_byte_short.store(false, Ordering::Release);
         *self.lead_bounds.lock().unwrap() = Some(InstalledLead {
             height_limit,
             lead_from,
             bytes_left,
         });
         self.lead_bounds_dirty.store(false, Ordering::Release);
+    }
+
+    /// Class A bytes still allowed above the match. `None` once the lead has lifted.
+    /// A clear `byte_capped` flag skips the feed lock.
+    pub fn unproven_bytes_left(&self) -> Option<u64> {
+        if !self.byte_capped.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.lock().unwrap().lead_bytes_left
+    }
+
+    /// Confirm cannot take the next body. The remainder may still be above zero
+    /// when that body is larger than what is left.
+    pub fn byte_lead_holds(&self) -> bool {
+        self.lead_byte_short.load(Ordering::Acquire) || self.unproven_bytes_left() == Some(0)
     }
 
     /// Install the next unproven lead. A repeat of the lifted lead does not
@@ -645,6 +666,7 @@ impl ConfirmFeed {
             }
             g.lead_bytes_left = Some(next);
         }
+        self.lead_byte_short.store(false, Ordering::Release);
         drop(g);
         self.lead_bounds_dirty.store(true, Ordering::Release);
         self.publish_cleared_plan();
@@ -3665,11 +3687,15 @@ pub fn take_unproven_lead_at(
     let mut g = feed.inner.lock().unwrap();
     if g.height_limit.is_none() && g.lead_bytes_left.is_none() {
         drop(g);
+        feed.lead_byte_short.store(false, Ordering::Release);
         return heights;
     }
+    let wave_empty = heights.is_empty();
     let mut out = Vec::with_capacity(heights.len());
     let mut bytes_left = g.lead_bytes_left;
     let mut reserved = Vec::new();
+    let mut short = false;
+    let mut missing_wire = false;
     for (i, ht) in heights.into_iter().enumerate() {
         if g.height_limit.is_some_and(|cap| ht > cap) {
             break;
@@ -3677,12 +3703,17 @@ pub fn take_unproven_lead_at(
         if ht > g.lead_from {
             if let Some(&held) = g.lead_reserved.get(&ht) {
                 let Some(wire) = wires.and_then(|w| w.get(i)).copied() else {
+                    missing_wire = true;
                     break;
                 };
                 if wire > held {
-                    let Some(left) = bytes_left else { break };
+                    let Some(left) = bytes_left else {
+                        missing_wire = true;
+                        break;
+                    };
                     let extra = wire - held;
                     if extra > left {
+                        short = true;
                         break;
                     }
                     bytes_left = Some(left - extra);
@@ -3690,9 +3721,11 @@ pub fn take_unproven_lead_at(
                 }
             } else if let Some(left) = bytes_left {
                 let Some(wire) = wires.and_then(|w| w.get(i)).copied() else {
+                    missing_wire = true;
                     break;
                 };
                 if wire > left {
+                    short = true;
                     break;
                 }
                 bytes_left = Some(left - wire);
@@ -3713,6 +3746,14 @@ pub fn take_unproven_lead_at(
             }
         }
     }
+    if !wave_empty {
+        if short {
+            feed.lead_byte_short.store(true, Ordering::Release);
+        } else if !missing_wire {
+            feed.lead_byte_short.store(false, Ordering::Release);
+        }
+    }
+    drop(g);
     out
 }
 

@@ -7693,6 +7693,461 @@ fn a_peer_cannot_witness_checkpoints_it_supplied() {
     assert_eq!(st.header_walk.witness_height, Some(matched));
 }
 
+/// Two full batches from peer 0, and peer 2 free to replay the second one.
+fn two_batches(
+    label: &str,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    IbdWorkState,
+    mpsc::UnboundedReceiver<PeerCmd>,
+    Vec<Header>,
+    BlockHash,
+) {
+    let (_dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    hub.milestone = floor_milestone(1_000_000);
+    let gen = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
+    let (s0, rx0) = slot(0);
+    let (s2, rx2) = slot(2);
+    std::mem::forget(rx0);
+    let mut st = IbdWorkState::new(vec![s0, s2], Some(gen.block_hash()), Some(0));
+    ensure_origin(&mut st, &hub);
+    fill_to_cap(&mut st);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let first = headers_after(gen, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 8);
+    let end = *first.last().unwrap();
+    apply(&mut st, &hub, 0, first);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let second = headers_after(end, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 9);
+    apply(&mut st, &hub, 0, second.clone());
+    let tip = second.last().unwrap().block_hash();
+    assert_eq!(st.header_walk.tip_hash(), Some(tip));
+    assert!(st.header_walk.witness_height.is_none());
+    assert!(st.header_walk.checkpoints.len() >= 2);
+    (_dir, hub, st, rx2, second, end.block_hash())
+}
+
+fn three_quarters() -> u32 {
+    UNPROVEN_LEAD_BLOCKS / 4 * 3
+}
+
+#[test]
+fn a_witness_ask_waits_until_confirm_is_three_quarters_through_the_lead() {
+    let (_dir, hub, mut st, mut rx2, _second, locator) = two_batches("unproven-witness-ask");
+    let tip = st.header_walk.tip_hash();
+    queue_witness_extension(&mut st, three_quarters() - 1, false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    note_lane(&mut st, 0);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert!(
+        rx2.try_recv().is_err(),
+        "an in-flight walk ask stays in flight"
+    );
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    st.header_walk.walk.peer = None;
+    st.header_walk.walk.at = None;
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let command = rx2.try_recv().expect("the free peer is asked");
+    match command {
+        PeerCmd::GetHeaders { locator: asked } => assert_eq!(asked, vec![locator]),
+        _ => panic!("witness ask was not getheaders"),
+    }
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert_eq!(st.header_walk.reserved, Some(0));
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+}
+
+#[test]
+fn a_matching_witness_reply_extends_the_lead_by_one_window() {
+    let (_dir, hub, mut st, mut rx2, second, _locator) = two_batches("unproven-witness-match");
+    let tip = st.header_walk.tip_hash();
+    let target = st.header_walk.checkpoints.last().unwrap().height;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    apply(&mut st, &hub, 2, second);
+    assert_eq!(st.header_walk.witness_height, Some(target));
+    assert_eq!(
+        unproven_confirm_limit(&st),
+        Some(target + UNPROVEN_LEAD_BLOCKS)
+    );
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert!(st.header_walk.challenger.is_none());
+    let peer = st.slots.iter().find(|s| s.id == 2).unwrap();
+    assert!(!peer.chain.probed());
+    assert!(!peer.chain.probe_from_tip());
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "the new lead does not ask again at the old three-quarter mark"
+    );
+}
+
+#[test]
+fn an_open_witness_reply_still_counts_after_the_match_moves() {
+    let (_dir, hub, mut st, mut rx2, second, locator) = two_batches("unproven-witness-match-moves");
+    let tip = st.header_walk.tip_hash();
+    let target = st.header_walk.checkpoints.last().unwrap().height;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    st.header_walk.witness_height = Some(1);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.matched, Some(1));
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    assert_eq!(st.header_walk.witness_lead.locator, locator);
+    assert_eq!(st.header_walk.witness_lead.target, target);
+    apply(&mut st, &hub, 2, second);
+    assert_eq!(st.header_walk.witness_height, Some(target));
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert!(st.header_walk.challenger.is_none());
+    assert!(st.header_walk.witness_lead.open.is_none());
+}
+
+#[test]
+fn a_new_match_asks_a_peer_that_missed_the_old_one() {
+    let (_dir, _hub, mut st, _rx2, _second, locator) = two_batches("unproven-witness-retry-match");
+    queue_witness_extension(&mut st, three_quarters(), false);
+    st.header_walk.witness_lead.owed = None;
+    st.header_walk.witness_lead.tried.insert(2);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "the same match does not ask a peer who already missed"
+    );
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    st.header_walk.witness_height = Some(1);
+    queue_witness_extension(&mut st, 1 + three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    assert_eq!(st.header_walk.witness_lead.locator, locator);
+    assert!(!st.header_walk.witness_lead.tried.contains(&2));
+}
+
+#[test]
+fn a_divergent_witness_reply_stays_off_the_walk() {
+    let (_dir, hub, mut st, mut rx2, _second, locator_parent) =
+        two_batches("unproven-witness-diverge");
+    let tip = st.header_walk.tip_hash();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    let parent = st
+        .header_walk
+        .checkpoints
+        .iter()
+        .find(|c| c.hash == locator_parent)
+        .and_then(|c| c.header)
+        .expect("the locator checkpoint keeps its header");
+    let other = headers_after(parent, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 90);
+    apply(&mut st, &hub, 2, other);
+    assert!(st.header_walk.witness_height.is_none());
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert!(st.header_walk.challenger.is_none());
+    assert_eq!(st.header_walk.reserved, Some(0));
+}
+
+#[test]
+fn a_busy_witness_peer_is_asked_once_its_probe_ends() {
+    let (_dir, hub, mut st, mut rx2, _second, locator) = two_batches("unproven-witness-busy");
+    st.header_walk.probe_open = Some(2);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    st.header_walk.probe_open = None;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    match rx2
+        .try_recv()
+        .expect("the peer is asked once the probe is done")
+    {
+        PeerCmd::GetHeaders { locator: asked } => assert_eq!(asked, vec![locator]),
+        _ => panic!("witness ask was not getheaders"),
+    }
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    assert_eq!(st.header_walk.reserved, Some(0));
+}
+
+#[test]
+fn a_short_checkpoint_gap_is_not_a_witness_ask() {
+    let (_dir, _hub, mut st, _rx2, _second, _locator) = two_batches("unproven-witness-gap");
+    for (i, checkpoint) in st.header_walk.checkpoints.iter_mut().enumerate() {
+        checkpoint.height = 50 + i as u32;
+    }
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    let prev = st.header_walk.checkpoints.len() - 2;
+    let prev_h = st.header_walk.checkpoints[prev].height;
+    st.header_walk.checkpoints.last_mut().unwrap().height =
+        prev_h + rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+}
+
+#[test]
+fn a_byte_cap_asks_before_three_quarters_of_the_lead() {
+    let (_dir, _hub, mut st, _rx2, _second, locator) = two_batches("unproven-witness-bytes");
+    let below = three_quarters() - 1;
+    queue_witness_extension(&mut st, below, false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    queue_witness_extension(&mut st, below, true);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    assert_eq!(st.header_walk.witness_lead.locator, locator);
+    st.header_walk.witness_lead = WitnessLead::default();
+    queue_witness_extension(&mut st, 0, true);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "a tip still on the match has not spent the lead"
+    );
+}
+
+/// The stored queue has no checkpoint under the cap. The next one the walk
+/// adds is above it. The ask uses the header 2,000 below that checkpoint
+/// when that height is still inside the lead.
+#[test]
+fn a_restart_above_the_cap_asks_for_the_header_inside_the_lead() {
+    let (_dir, _hub, mut st, _rx2, _second, _locator) = two_batches("unproven-witness-restart");
+    let full = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
+    let cap = UNPROVEN_LEAD_BLOCKS;
+    let target = cap + 1_500;
+    let locator_height = target - full;
+    assert!(locator_height <= cap);
+    let locator_hash = st.header_walk.tip_hash().expect("the walk has a tip");
+    let checkpoint_hash = st.header_walk.checkpoints.last().unwrap().hash;
+    let supplier = st.header_walk.checkpoints.last().unwrap().supplied_by;
+    st.header_walk.checkpoints.clear();
+    st.header_walk.checkpoints.push(Checkpoint {
+        hash: checkpoint_hash,
+        height: target,
+        height_wide: u64::from(target),
+        work: st.header_walk.tip_work(),
+        header: None,
+        times: Vec::new(),
+        diff: DiffSnap::default(),
+        supplied_by: supplier,
+    });
+    st.header_walk.tip.height = target;
+    st.header_walk.tip.hash = Some(checkpoint_hash);
+    for slot in &mut st.slots {
+        slot.peer_height = u32::MAX;
+    }
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "a locator the reply cannot resolve is not an ask"
+    );
+    st.record_height(locator_hash, locator_height);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    assert_eq!(st.header_walk.witness_lead.target, target);
+    assert_eq!(st.header_walk.witness_lead.locator, locator_hash);
+
+    st.hash_height.remove(&locator_hash);
+    st.header_walk.witness_lead = WitnessLead::default();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "height_to_hash alone is not a height the reply can read"
+    );
+
+    st.header_walk.tip.height = locator_height;
+    st.header_walk.tip.hash = Some(locator_hash);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.locator, locator_hash);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+
+    st.header_walk.witness_lead = WitnessLead::default();
+    let above = cap + full + 10;
+    st.header_walk.checkpoints[0].height = above;
+    st.header_walk.checkpoints[0].height_wide = u64::from(above);
+    st.header_walk.tip.height = above - full;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(
+        st.header_walk.witness_lead.owed.is_none(),
+        "a locator above the cap is not a window"
+    );
+}
+
+/// A restart seeds the stored headers with no checkpoint. The reply that
+/// starts at one of those headers and passes through the checkpoint above
+/// the cap moves the witness.
+#[test]
+fn a_restart_reply_from_the_stored_header_extends_the_lead() {
+    let (_dir, mut hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("unproven-witness-restart-reply");
+    hub.ensure_genesis().unwrap();
+    hub.milestone = floor_milestone(1_000_000);
+    let gen = hub.tip_hash().unwrap();
+    let gen_hdr = hub.header_of(&gen).unwrap();
+    let stored = headers_after(gen_hdr, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 4);
+    hub.ensure_headers_batch(&stored).unwrap();
+    let (s0, rx0) = slot(0);
+    let (s2, mut rx2) = slot(2);
+    std::mem::forget(rx0);
+    let mut st = IbdWorkState::new(vec![s0, s2], Some(gen), Some(0));
+    rbitcoin_ibd::ibd::path::seed_work_path_from_store(&mut st, &hub);
+    ensure_origin(&mut st, &hub);
+    assert!(st.header_walk.checkpoints.is_empty());
+    assert_eq!(st.header_walk.base_height, 0);
+    let locator_header = *stored.last().unwrap();
+    let locator_hash = locator_header.block_hash();
+    let reply = headers_after(
+        locator_header,
+        rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32,
+        5,
+    );
+    let full = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
+    let cap = UNPROVEN_LEAD_BLOCKS;
+    let locator_height = cap - 500;
+    let target = locator_height + full;
+    assert!(target > cap);
+    let supplier = st.slots.iter().find(|s| s.id == 0).unwrap().net;
+    let checkpoint_hash = reply.last().unwrap().block_hash();
+    st.header_walk.checkpoints.push(Checkpoint {
+        hash: checkpoint_hash,
+        height: target,
+        height_wide: u64::from(target),
+        work: st.header_walk.tip_work(),
+        header: Some(*reply.last().unwrap()),
+        times: Vec::new(),
+        diff: DiffSnap::default(),
+        supplied_by: Some(supplier),
+    });
+    st.header_walk.tip.height = target;
+    st.header_walk.tip.hash = Some(checkpoint_hash);
+    st.record_height(locator_hash, locator_height);
+    for slot in &mut st.slots {
+        slot.peer_height = u32::MAX;
+    }
+    let tip = st.header_walk.tip_hash();
+    let reserved = st.header_walk.reserved;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.owed, Some(2));
+    assert_eq!(st.header_walk.witness_lead.locator, locator_hash);
+    assert_eq!(st.header_walk.witness_lead.target, target);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    match rx2.try_recv().expect("the second peer is asked") {
+        PeerCmd::GetHeaders { locator: asked } => assert_eq!(asked, vec![locator_hash]),
+        _ => panic!("witness ask was not getheaders"),
+    }
+    apply(&mut st, &hub, 2, reply);
+    assert_eq!(st.header_walk.witness_height, Some(target));
+    assert_eq!(
+        unproven_confirm_limit(&st),
+        Some(target + UNPROVEN_LEAD_BLOCKS)
+    );
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert_eq!(st.header_walk.reserved, reserved);
+    let peer = st.slots.iter().find(|s| s.id == 2).unwrap();
+    assert!(!peer.chain.probed());
+    assert!(!peer.chain.probe_from_tip());
+}
+
+#[test]
+fn a_missed_witness_ask_keeps_the_reserved_walker() {
+    let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-expire");
+    let tip = st.header_walk.tip_hash();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    st.header_walk.walk.at = Instant::now().checked_sub(LOOKAHEAD_ASK + Duration::from_secs(1));
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert!(st.header_walk.witness_lead.open.is_none());
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    assert_eq!(st.header_walk.reserved, Some(0));
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+}
+
+#[test]
+fn a_disconnected_witness_peer_is_not_asked_again_this_lead() {
+    let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-forget");
+    queue_witness_extension(&mut st, three_quarters(), false);
+    forget_walk_peer(&mut st, 2);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+
+    st.header_walk.witness_lead = WitnessLead::default();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    forget_walk_peer(&mut st, 2);
+    assert!(st.header_walk.witness_lead.open.is_none());
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    assert_eq!(st.header_walk.reserved, Some(0));
+}
+
+#[test]
+fn a_refused_witness_send_is_not_retried_this_lead() {
+    let (_dir, hub, mut st, rx2, _second, _locator) = two_batches("unproven-witness-refused");
+    let tip = st.header_walk.tip_hash();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    drop(rx2);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert!(st.header_walk.witness_lead.open.is_none());
+    assert!(st.header_walk.witness_lead.owed.is_none());
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    assert_eq!(st.header_walk.reserved, Some(0));
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+}
+
+#[test]
+fn a_spent_byte_lead_is_published_before_the_height_cap() {
+    use rbitcoin_ibd::ibd::progress::{StatusBoard, UnprovenHoldWhy};
+    use rbitcoin_ibd::ibd::publish_status_snap;
+
+    let (_dir, hub, mut st, _gen) = opened("unproven-byte-status", true);
+    let hub = std::sync::Arc::new(hub);
+    let op_true = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    hub.mine(3, op_true, vec![]).unwrap();
+    st.header_walk.tip.height = 10;
+    let board = StatusBoard::new();
+    publish_status_snap(&st, &hub, &board, false);
+    assert!(board.snap.lock().unwrap().confirm_hold.is_none());
+    publish_status_snap(&st, &hub, &board, true);
+    let hold = board
+        .snap
+        .lock()
+        .unwrap()
+        .confirm_hold
+        .expect("a spent byte lead is a hold");
+    assert!(hold.bytes);
+    assert_eq!(hold.matched, 0);
+    assert!(hold.cap > 3);
+    assert!(matches!(hold.why, UnprovenHoldWhy::Work(_)));
+    st.header_walk.clock_refused = true;
+    publish_status_snap(&st, &hub, &board, true);
+    let clock = board.snap.lock().unwrap().confirm_hold.expect("clock");
+    assert_eq!(clock.why, UnprovenHoldWhy::Clock);
+}
+
+#[test]
+fn a_witness_reply_from_another_checkpoint_does_not_move_the_lead() {
+    let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-other");
+    let tip = st.header_walk.tip_hash();
+    let gen = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    let earlier = headers_after(gen, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 8);
+    apply(&mut st, &hub, 2, earlier);
+    assert!(st.header_walk.witness_height.is_none());
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert!(st.header_walk.witness_lead.tried.contains(&2));
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(st.header_walk.witness_lead.owed.is_none());
+}
+
 #[test]
 fn a_proved_walk_does_not_take_a_new_match() {
     let (_dir, hub, mut st, gen) = opened("unproven-proved-witness", true);

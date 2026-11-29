@@ -528,9 +528,21 @@ impl Drop for PeerBookSession {
 }
 
 #[doc(hidden)]
-pub fn publish_status_snap(st: &IbdWorkState, hub: &ChainHub, board: &StatusBoard) {
+pub fn publish_status_snap(
+    st: &IbdWorkState,
+    hub: &ChainHub,
+    board: &StatusBoard,
+    byte_blocked: bool,
+) {
     let headers = header_walk::header_status_view(st, hub);
     let peers = st.slots.iter().filter(|s| s.alive).count();
+    let height_limit = header_walk::unproven_confirm_limit(st);
+    let matched = header_walk::unproven_matched(st).unwrap_or(0);
+    let minimum_work = hub
+        .milestone
+        .anchor
+        .map(|anchor| anchor.min_work_be)
+        .unwrap_or([0; 32]);
     board.publish(StatusSnap {
         peers,
         horizon: headers.horizon,
@@ -542,6 +554,16 @@ pub fn publish_status_snap(st: &IbdWorkState, hub: &ChainHub, board: &StatusBoar
         header_work_ok: headers.work_ok,
         header_walk: headers.walk,
         header_quiet: headers.quiet,
+        confirm_hold: progress::confirm_hold(&progress::ConfirmHoldView {
+            height_limit,
+            matched,
+            tip: hub.tip_height().unwrap_or(0),
+            headers: headers.height,
+            work: st.header_walk.tip_work(),
+            minimum_work,
+            byte_blocked,
+            clock_refused: st.header_walk.clock_refused,
+        }),
     });
 }
 
@@ -995,6 +1017,11 @@ pub async fn ibd_cancellable(
                 hub.clear_header_inv_challenge();
             }
             header_walk::probe_unprobed_peer(st, hub.as_ref());
+            header_walk::queue_witness_extension(
+                st,
+                hub.tip_height().unwrap_or(0),
+                confirm_feed.byte_lead_holds(),
+            );
             let challenge_due = header_walk::inv_challenge_due(st);
             if cadence.headers_due(now_cadence, path_empty, challenge_due) {
                 let live = st.ordered_set.len();
@@ -1375,7 +1402,12 @@ pub async fn ibd_cancellable(
                     AllPeersDead::WaitRedial => {}
                 }
             }
-            publish_status_snap(st, hub.as_ref(), &status_board);
+            publish_status_snap(
+                st,
+                hub.as_ref(),
+                &status_board,
+                confirm_feed.byte_lead_holds(),
+            );
             if let Some(p) = st.perms.as_ref() {
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));
             }
