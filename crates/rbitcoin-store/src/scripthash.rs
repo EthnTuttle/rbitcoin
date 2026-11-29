@@ -2192,7 +2192,6 @@ impl ScriptHashTable {
             let t_body = std::time::Instant::now();
             let mut batch = IngestBatch::default();
             let mut staged = 0u64;
-            let mut t_head = None;
             // The read side covers the move and the commit. A flush stores
             // allocators under the write side, so it waits. Clear takes that
             // write side too, and runs after this guard drops.
@@ -2229,27 +2228,23 @@ impl ScriptHashTable {
                 } else {
                     #[cfg(debug_assertions)]
                     pause_before_staged_commit();
-                    t_head = Some(std::time::Instant::now());
+                    let t_head = std::time::Instant::now();
                     let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
                     let before = self.ovf_seal_stamp();
-                    match self.commit_staged_batch(&batch, flush_each) {
-                        Ok(gen) => Some((gen, before, batch.written)),
-                        Err(e) => return Err(e),
-                    }
+                    let gen = self.commit_staged_batch(&batch, flush_each)?;
+                    Some((gen, before, batch.written, t_head))
                 }
             };
-            let Some((gen, before, n)) = published else {
+            let Some((gen, before, n, t_head)) = published else {
                 continue;
             };
             if let Err(e) = self.dirty.clear_if_unchanged(&self.store_dir, gen, false) {
                 let _ = self.hold_dirty();
                 return Err(e);
             }
-            if let Some(t_head) = t_head {
-                timing.head_ns = timing
-                    .head_ns
-                    .saturating_add(t_head.elapsed().as_nanos() as u64);
-            }
+            timing.head_ns = timing
+                .head_ns
+                .saturating_add(t_head.elapsed().as_nanos() as u64);
             if self.ovf_seal_stamp() != before {
                 retarget_ingest_after_seal(&mut heads);
             }

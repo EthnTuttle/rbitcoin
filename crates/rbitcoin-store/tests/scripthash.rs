@@ -5214,7 +5214,8 @@ fn a_marker_that_cannot_be_written_restores_the_allocator() {
 
 /// A flush that runs after the allocator moves and before the commit must
 /// wait. Storing those words with no mark makes the next open read a bump
-/// past the file and fail, and it does not rebuild.
+/// past the file and fail, and it does not rebuild. The index is unmarked
+/// at the pause, so `flush_for_close` takes `flush_async`.
 #[cfg(debug_assertions)]
 #[test]
 fn a_flush_during_stage_waits_for_the_commit() {
@@ -5242,16 +5243,27 @@ fn a_flush_during_stage_waits_for_the_commit() {
         let t = std::sync::Arc::clone(&t);
         std::thread::spawn(move || t.flush())
     };
-    let early = flush_finished(&flush, std::time::Duration::from_millis(400));
+    let close = {
+        let t = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || t.flush_for_close())
+    };
+    let early_flush = flush_finished(&flush, std::time::Duration::from_millis(400));
+    let early_close = flush_finished(&close, std::time::Duration::from_millis(400));
     rbitcoin_store::scripthash::release_staged_commit();
     let appended = append.join().unwrap();
     let flushed = flush.join().unwrap();
+    let closed = close.join().unwrap();
     assert!(
-        early.is_none(),
-        "flush stored a staged allocator before the commit: {early:?}"
+        early_flush.is_none(),
+        "flush stored a staged allocator before the commit: {early_flush:?}"
+    );
+    assert!(
+        early_close.is_none(),
+        "flush_for_close stored a staged allocator before the commit: {early_close:?}"
     );
     appended.unwrap();
     flushed.unwrap();
+    closed.unwrap();
     let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
         .unwrap()
         .0;
