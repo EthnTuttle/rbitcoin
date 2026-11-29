@@ -7787,6 +7787,28 @@ fn a_matching_witness_reply_extends_the_lead_by_one_window() {
 }
 
 #[test]
+fn an_open_witness_reply_still_counts_after_the_match_moves() {
+    let (_dir, hub, mut st, mut rx2, second, locator) = two_batches("unproven-witness-match-moves");
+    let tip = st.header_walk.tip_hash();
+    let target = st.header_walk.checkpoints.last().unwrap().height;
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    st.header_walk.witness_height = Some(1);
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert_eq!(st.header_walk.witness_lead.matched, Some(1));
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    assert_eq!(st.header_walk.witness_lead.locator, locator);
+    assert_eq!(st.header_walk.witness_lead.target, target);
+    apply(&mut st, &hub, 2, second);
+    assert_eq!(st.header_walk.witness_height, Some(target));
+    assert_eq!(st.header_walk.tip_hash(), tip);
+    assert!(st.header_walk.challenger.is_none());
+    assert!(st.header_walk.witness_lead.open.is_none());
+}
+
+#[test]
 fn a_divergent_witness_reply_stays_off_the_walk() {
     let (_dir, hub, mut st, mut rx2, _second, locator_parent) =
         two_batches("unproven-witness-diverge");

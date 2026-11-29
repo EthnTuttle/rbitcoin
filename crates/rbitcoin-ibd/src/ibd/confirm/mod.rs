@@ -666,8 +666,8 @@ impl ConfirmFeed {
             }
             g.lead_bytes_left = Some(next);
         }
-        drop(g);
         self.lead_byte_short.store(false, Ordering::Release);
+        drop(g);
         self.lead_bounds_dirty.store(true, Ordering::Release);
         self.publish_cleared_plan();
     }
@@ -3746,7 +3746,6 @@ pub fn take_unproven_lead_at(
             }
         }
     }
-    drop(g);
     if !wave_empty {
         if short {
             feed.lead_byte_short.store(true, Ordering::Release);
@@ -3754,6 +3753,7 @@ pub fn take_unproven_lead_at(
             feed.lead_byte_short.store(false, Ordering::Release);
         }
     }
+    drop(g);
     out
 }
 
