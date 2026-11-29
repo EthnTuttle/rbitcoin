@@ -58,8 +58,8 @@ ram_disk_step_body() {
     in_body { sub(/^          /, ""); print }
   ' "$ROOT/.github/workflows/ci.yml"
 }
-assert_ok "macos-test caches workspace crates" \
-  bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q "cache-workspace-crates: \"true\""' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "macos-test caches workspace crates under a new key" \
+  bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q "cache-workspace-crates: \"true\"" && awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q "prefix-key: v1-ws"' _ "$ROOT/.github/workflows/ci.yml"
 
 assert_ok "macos-test ram disk step writes TMPDIR" bash -c '
   body=$1; root=$2; envfile=$3; pathbin=$4
