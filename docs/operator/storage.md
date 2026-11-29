@@ -174,7 +174,7 @@ stops instead of stalling.
 
 ## Schema upgrade
 
-Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 30`). This section is
+Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 31`). This section is
 the operator copy-paste only — do not treat it as a second layout map.
 
 Open **never silently wipes** a populated store (policy:
@@ -182,23 +182,30 @@ Open **never silently wipes** a populated store (policy:
 rewrites `meta` (payload-only) or **refuses** with a one-line message that
 names the dirs. Corrupt files are **not** repaired in-process.
 
+Schema 31 adds page-guard marks under `store/guard/` and changes no table.
+Meta **30** is rewritten to 31 before anything else is written. Meta **below
+29** is rewritten to 29 before the spend delta adopts `spent.body`, and to 31
+only after that adoption. A kill before the second rewrite opens again and
+adopts again. After it, a 30 binary refuses the directory.
+
 | Incoming `meta` | What this binary does |
 |-----------------|------------------------|
-| **30** | Open. `spent.delta/` records every spend; `spent.body` holds only folded pages. A datadir from an earlier build of schema 30 refuses with a wipe line. |
-| **29** | Rewrite `meta` to 30, read `spent.body` once to take its pages as folded, publish them with a committed `spend.pages` log as the first spend delta generation, and remove the 29 files. `spent.body` is not written. No Class A rewrite. |
-| **28** | Rewrite `meta` to 30 and sync the store directory, then read `spent.body` once to take its pages as folded, publish them with a committed `spend.pages` log, if any, as the first spend delta generation, and remove the 28 files. No table rewrite. A schema-28 binary then refuses the directory. |
-| **27** | Rewrite `meta` to 30 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. A schema-27 binary then refuses the directory. |
-| **26** | Rewrite `meta` to 30 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. A 0.9.0 binary then refuses the directory. |
-| **25** | If `header.body` is still 96 B, rewrite each row to 88 B (`header.body.grow`, then rename), dropping trailing size and weight. An 88 B body is left alone. Then rewrite `meta` to 30. |
-| **24** | Same header shrink as 25. Zero-extend `txstat.body` to the `create.loc` count (no `txout.body` rewrite). Unlink leftover `txfixed.body`. Rewrite `meta` to 30. |
-| **23** | Headers stay 88 B. Rewrite `meta` to 30. `txstat.body` is created and aligned to the loc count when it is missing or short. |
-| **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite and `txstat` align as 23. |
-| **22**, empty Class A | Rewrite `meta` to 30, then open. |
+| **31** | Open. Page-guard marks may exist under `store/guard/`. No table change. |
+| **30** | Rewrite `meta` to 31 before anything else is written. No table change. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
+| **29** | Read `spent.body` once to take its pages as folded, publish them with a committed `spend.pages` log as the first spend delta generation, then rewrite `meta` to 31 and remove the 29 files. `spent.body` is not written. No Class A rewrite. A 29 binary then refuses the directory. |
+| **28** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded and publish them with a committed `spend.pages` log, if any, as the first spend delta generation. No table rewrite. Then rewrite `meta` to 31 and remove the 28 files. A schema-28 binary then refuses the directory. |
+| **27** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 31. A 0.9.2 binary then refuses the directory. |
+| **26** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 31. A 0.9.0 binary then refuses the directory. |
+| **25** | If `header.body` is still 96 B, rewrite each row to 88 B (`header.body.grow`, then rename), dropping trailing size and weight, before any `meta` write. An 88 B body is left alone. Then the same `meta` 29 stamp, spend adoption, and `meta` 31 as 28. |
+| **24** | Same header shrink as 25, before any `meta` write. Zero-extend `txstat.body` to the `create.loc` count (no `txout.body` rewrite). Unlink leftover `txfixed.body`. Then the same `meta` 29 stamp, spend adoption, and `meta` 31 as 28. |
+| **23** | Headers stay 88 B. Rewrite `meta` to 29. `txstat.body` is created and aligned to the loc count when it is missing or short. Then adopt the spend delta and rewrite `meta` to 31. |
+| **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite, `txstat` align, spend adoption, and `meta` 31 as 23. |
+| **22**, empty Class A | Rewrite `meta` to 29, then to 31, and open. |
 | **Below 22**, empty or occupied | **Refuse.** One line: `schema before 22 refuses this datadir; wipe datadir and redo IBD`. Wipe the datadir and redo IBD. No per-version rewrite. |
 
 On every open of meta 22–25 the node also renames leftover `inwit.*` to `seqsigwit.*` and `inputs.*` to `input.*`. A missing `input.loc` with seqsigwit prevouts backfills parent edges. A crash during the 96 B→88 B rewrite leaves the old `meta`; the next open retries the shrink. Size and weight after that come from `txstat`.
 
-A `txstat.body` cell written as four ULEBs starting with `n_in` (an unreleased 25 experiment) is not detected and is not rewritten. Resync that datadir. A **26 binary** refuses 27 `meta`. A **25 binary** refuses 26 `meta`. A **24 binary** refuses 25 `meta` (do not downgrade in place). A **23 binary** refuses 24+ `meta`. A **22 binary** refuses 23+ `meta`. A **21 binary** refuses 22+ `meta`. A **19 binary** refuses 20+ `meta`.
+A `txstat.body` cell written as four ULEBs starting with `n_in` (an unreleased 25 experiment) is not detected and is not rewritten. Resync that datadir. A **30 binary** refuses 31 `meta`. A **26 binary** refuses 27 `meta`. A **25 binary** refuses 26 `meta`. A **24 binary** refuses 25 `meta` (do not downgrade in place). A **23 binary** refuses 24+ `meta`. A **22 binary** refuses 23+ `meta`. A **21 binary** refuses 22+ `meta`. A **19 binary** refuses 20+ `meta`.
 
 When meta is below 22, the log line is:
 
