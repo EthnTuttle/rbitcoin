@@ -703,8 +703,9 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
         // connection code. A paused clock moves once every task waits, and
         // loopback bytes still in flight look like waiting, so over a socket
         // the clock could pass the client's timeout before the server read
-        // the head. Over the pipe the server has parked on the body, with its
-        // deadline set, before any task waits.
+        // the head. Over the pipe the request is already buffered when the
+        // client parks on the answer, so the server task is runnable and the
+        // clock holds until it has parked on the body with its deadline set.
         let (ctx, _ctx_dir) = http_wait_ctx();
         let app = rpc_app(AppState {
             ctx,
