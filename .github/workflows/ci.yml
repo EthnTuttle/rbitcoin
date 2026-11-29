@@ -287,9 +287,12 @@ jobs:
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
       # Workspace crates are about two minutes of this job. Other jobs
       # leave them out of the cache so a source edit does not thrash it.
+      # prefix-key starts a new entry: a full hit of the old dep-only
+      # cache would not save these crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos-26-test
+          prefix-key: v1-ws
           workspaces: ". -> target/dev"
           cache-workspace-crates: "true"
       # Tests run init-submodule.sh when the Core data is missing, and the
