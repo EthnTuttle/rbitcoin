@@ -50,6 +50,15 @@ RULES = [
     # before anything can name it. No byte below that length was durable.
     (r"MULTI_SECTOR", r"header\.head", r"HashHead::create_with_slots",
      "new head generation: slot table zeroed before its first sync"),
+    # A commit runs inside mark_and_run. A seal runs inside dirty_publish,
+    # which calls the same helper. An unlink or a deferred empty-head commit
+    # runs inside dirty_write. scripthash.dirty is synced before the first
+    # byte. A commit drops the mark only after the bytes it wrote are synced,
+    # and a crash while the mark is set refuses the index until it is rebuilt.
+    # Only on that stack.
+    (r"MULTI_SECTOR", r"scripthash",
+     r"ScriptHashTable::dirty_(write|publish)|ShDirty::mark_and_run",
+     "scripthash write under scripthash.dirty: a crash refuses the index until it is rebuilt"),
     (r"MULTI_SECTOR", r"scripthash", r"unlink::restore_page|unlink::arm_undo|recover_unlink_undos",
      "legacy unlink undo replay at open, or its test hook"),
     (r"MULTI_SECTOR", r"blockfilter\.body", r"repair_body|repaired_filter_body",
