@@ -27,7 +27,8 @@ env:
 #
 # `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
 # test, windows, macos, and macos-test each have their own runner.
-# coverage, pread-release, toolchains, and nixos-module-eval wait for qc and test.
+# coverage waits for qc and test. pread-release, toolchains, and
+# nixos-module-eval wait for qc only. They read no suite artifact.
 # Balance: qc stays shorter than test, so it never holds that wait. The
 # release-profile check and rustdoc run in pread-release, and the fuzz-run
 # dry-run contract in toolchains: both finish well before coverage, the longest
@@ -284,10 +285,13 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
+      # Workspace crates are about two minutes of this job. Other jobs
+      # leave them out of the cache so a source edit does not thrash it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos-26-test
           workspaces: ". -> target/dev"
+          cache-workspace-crates: "true"
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
