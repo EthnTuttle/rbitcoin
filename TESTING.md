@@ -211,9 +211,14 @@ free (local workspace suite 141–299 s on disk, 79 s on tmpfs). With less than
 `RBTC_TEST_TMPFS_MIN_MB` (2048) free, it keeps the caller's `TMPDIR`.
 The same wrapper sets the child's address space to `RBTC_TEST_AS_MB`
 (6144, 6 GiB) so a mutant that allocates without bound dies in the test
-process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and
-`macos` stay on real disk. Local opt-in: export the same variable with an
-absolute path. Keep default-tier fixtures small: on tmpfs, test bytes are RAM.
+process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and the required `macos` smoke job stay on real disk. Local
+opt-in: export the same variable with an absolute path. Keep default-tier
+fixtures small: on tmpfs, test bytes are RAM.
+
+`macos-test` points `TMPDIR` at a ram disk
+([`scripts/macos-test-ramdisk.sh`](scripts/macos-test-ramdisk.sh)) before
+the suite. Store tests still flush. `F_FULLFSYNC` on that disk returns
+instead of waiting on the machine's drive, which is the same idea as tmpfs.
 
 **Skip flushes (opt-in):** every `sync_all` / `sync_data` goes through
 `rbitcoin_store::durability`. On macOS a flush is `F_FULLFSYNC`, which waits
@@ -366,13 +371,16 @@ Uses `cargo llvm-cov` with optional branch instrumentation. Local install if
 missing: `cargo install cargo-llvm-cov --locked`. On Nix, prefer
 `cargo-llvm-cov` from nixpkgs when available.
 
-**CI:** the `coverage` job installs a **prebuilt** `cargo-llvm-cov@0.6.14` via
-`taiki-e/install-action` pinned to a commit SHA (not a floating `v2` tag) —
-it does **not** `cargo install` from crates.io on every PR. The job is
-`timeout-minutes: 20` (step 15; `coverage.sh` GNU `timeout` 12m around
-`llvm-cov test`, override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented
-binary cannot sit until the runner 6h default. Do not pass `--report-time`
-(stable rustc 1.95.0 rejects it).
+**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` and
+`cargo-crap@0.4.3` via `taiki-e/install-action` pinned to a commit SHA (not a
+floating tag) and runs this script once, with the write probe on and
+`COVERAGE_HTML=0`. The `coverage` job downloads that lcov and runs the script
+again with `COVERAGE_SKIP_TESTS=1`: the floor and CRAP run, the suite does
+not. Neither job `cargo install`s from crates.io. Both are
+`timeout-minutes: 20` (step 15; GNU `timeout` 12m around `llvm-cov test`,
+override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented binary cannot sit
+until the runner 6h default. Do not pass `--report-time` (stable rustc
+1.95.0 rejects it).
 
 **Target dir:** the script sets `CARGO_TARGET_DIR` to **`target/cov`** (override
 with `CARGO_TARGET_DIR_COV`). Day-to-day `cargo test` / clippy use **`target/dev`**

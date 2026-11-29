@@ -7,6 +7,7 @@
 
 #![allow(clippy::type_complexity)]
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -565,7 +566,53 @@ fn in_store(path: &Path) -> bool {
             .is_some_and(|d| d.join("meta").is_file())
 }
 
-fn log(class: &str, path: &Path, committed: u64, offset: u64, len: u64) {
+thread_local! {
+    static SYMBOLICATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times this thread resolved a probe stack to symbols.
+///
+/// A second log from the same instruction pointers must not increment it.
+#[doc(hidden)]
+pub fn symbolication_count() -> u64 {
+    SYMBOLICATIONS.with(Cell::get)
+}
+
+/// `libc::backtrace` pointers for this thread. Resolving them to names is
+/// most of the probe's cost, and one stack is logged once.
+fn stack_fingerprint() -> Option<u64> {
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple",))]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut buf = [std::ptr::null_mut::<libc::c_void>(); 48];
+        // SAFETY: `buf` is a local array. `backtrace` writes at most that
+        // many pointers and returns how many it wrote.
+        let n = unsafe { libc::backtrace(buf.as_mut_ptr(), buf.len() as libc::c_int) };
+        if n <= 0 {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for ptr in &buf[..n as usize] {
+            (*ptr as usize).hash(&mut hasher);
+        }
+        Some(hasher.finish())
+    }
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple",)))]
+    {
+        None
+    }
+}
+
+fn logged_stacks() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    static STACKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    STACKS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[doc(hidden)]
+pub fn log(class: &str, path: &Path, committed: u64, offset: u64, len: u64) {
     let Some(out) = std::env::var_os("WRITE_PROBE_OUT") else {
         return;
     };
@@ -599,6 +646,15 @@ fn log(class: &str, path: &Path, committed: u64, offset: u64, len: u64) {
         );
         return;
     }
+    // Class and normalized path are known without symbols. The same
+    // instruction pointers already produced this entry.
+    let quick = stack_fingerprint().map(|fp| format!("{class} {parent}/{name} {fp:016x}"));
+    if let Some(quick) = &quick {
+        if logged_stacks().contains(quick) {
+            return;
+        }
+    }
+    SYMBOLICATIONS.with(|n| n.set(n.get() + 1));
     let bt = std::backtrace::Backtrace::force_capture().to_string();
     let frames: Vec<String> = bt
         .lines()
@@ -630,6 +686,9 @@ fn log(class: &str, path: &Path, committed: u64, offset: u64, len: u64) {
     let key = format!("{class} {parent}/{name} {caller}#{stack:016x}");
     let rest: Vec<String> = frames.into_iter().skip(1).collect();
     write_entry(&out, key, committed, offset, len, &rest);
+    if let Some(quick) = quick {
+        logged_stacks().insert(quick);
+    }
 }
 
 /// Classes `scripts/write-probe-classify.py` passes as safe by structure.

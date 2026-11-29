@@ -441,3 +441,34 @@ fn a_failed_footer_write_keeps_its_attempted_end_possible() {
         classify(&path, 0, 5000, &[0; 10], true, 0, WriteKind::Payload);
     assert_eq!((class, durable), (None, 4096));
 }
+
+/// Resolving a stack to names is the probe's cost. The same instruction
+/// pointers are resolved once; a different class from those pointers is
+/// its own entry.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple",))]
+#[test]
+fn a_repeated_stack_is_symbolicated_once() {
+    let dir = TempDir::labeled("write-probe-symbol").unwrap();
+    let path = dir.path().join("table");
+    let own_env = std::env::var_os("WRITE_PROBE_OUT").is_none();
+    if own_env {
+        std::env::set_var("WRITE_PROBE_OUT", dir.path().join("probe.log"));
+    }
+    // One call instruction. Two source lines are two stacks: `backtrace`
+    // records the return address.
+    fn write_twice(path: &Path, class: &str) {
+        for _ in 0..2 {
+            rbitcoin_store::write_probe::log(class, path, 0, 0, 8);
+        }
+    }
+    let before = rbitcoin_store::write_probe::symbolication_count();
+    write_twice(&path, "MULTI_SECTOR");
+    let again = rbitcoin_store::write_probe::symbolication_count();
+    rbitcoin_store::write_probe::log("LEN_BEFORE_SYNC", &path, 0, 0, 8);
+    let other = rbitcoin_store::write_probe::symbolication_count();
+    if own_env {
+        std::env::remove_var("WRITE_PROBE_OUT");
+    }
+    assert_eq!(again, before + 1, "one call site resolves its stack once");
+    assert_eq!(other, again + 1, "a different class is its own entry");
+}
