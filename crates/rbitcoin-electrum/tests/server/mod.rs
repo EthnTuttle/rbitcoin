@@ -2392,6 +2392,7 @@ async fn balance_read_across_a_connect_answers_at_the_new_tip() {
 async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
     let mut pad = pool_pad().await;
     pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0)]);
+    let (_, original) = pad.q.header_at_height(Height(1)).unwrap().unwrap();
     let mp = Arc::clone(&pad.mp);
     set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
         let hold = mp.template_hold();
@@ -2413,13 +2414,41 @@ async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
             .call(id, "blockchain.scripthash.get_balance", json!([sh]))
             .await;
         assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
-        assert_eq!(bal["chain_tip_height"], 1, "{bal}");
+        let (_, replaced) = pad.q.header_at_height(Height(1)).unwrap().unwrap();
+        assert_ne!(replaced.hash, original.hash, "block 1 was not replaced");
+        assert_eq!(
+            bal["chain_tip"],
+            rbitcoin_primitives::display_hash_hex(replaced.hash),
+            "{bal}"
+        );
         assert_eq!(
             reads.load(Ordering::SeqCst),
             reads_after,
             "balance reads after the reorg"
         );
     }
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A balance read that fails for another reason is not read again, even
+/// when a block connected during it moved the settle generation. Only a
+/// settle refusal earns the one retry (#2160).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn balance_read_error_across_a_connect_is_not_retried() {
+    let mut pad = pool_pad().await;
+    let mp = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        let hold = mp.template_hold();
+        pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
+        drop(hold);
+        Err("balance read failed".into())
+    });
+    let sh = pad.sh.clone();
+    let bal = pad
+        .call(1, "blockchain.scripthash.get_balance", json!([sh]))
+        .await;
+    assert_eq!(bal["error"]["message"], "balance read failed", "{bal}");
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 

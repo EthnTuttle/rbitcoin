@@ -2239,7 +2239,7 @@ fn outpoint_read_step(query: &Query, step: OutpointReadStep) -> Result<(), Strin
         hooks
             .iter()
             .position(|(k, s, _)| *k == key && *s == step)
-            .map(|i| hooks.swap_remove(i).2)
+            .map(|i| hooks.remove(i).2)
     };
     hook.map_or(Ok(()), |hook| hook(query))
 }
