@@ -178,17 +178,6 @@ fn a_fast_checkpoint_logs_one_info_summary_and_debug_detail() {
 }
 
 #[test]
-fn a_slow_checkpoint_promotes_its_detail_to_info() {
-    let mut r = CheckpointReport::default();
-    assert!(!rbitcoin_store::spend_delta::checkpoint_detail_is_info(&r));
-    r.total_ms = rbitcoin_store::spend_delta::CHECKPOINT_SLOW_TOTAL_MS;
-    assert!(rbitcoin_store::spend_delta::checkpoint_detail_is_info(&r));
-    r.total_ms = 0;
-    r.body_sync_ms = rbitcoin_store::spend_delta::CHECKPOINT_SLOW_SYNC_MS;
-    assert!(rbitcoin_store::spend_delta::checkpoint_detail_is_info(&r));
-}
-
-#[test]
 fn noted_slot_survives_commit_and_reload() {
     let d = dir();
     let pub_len = 4096u64;

@@ -473,7 +473,8 @@ Requires **tip mode** (`node: catch-up complete … tip tracking`). During IBD u
 | `ibd: perf {json}` | DEBUG | `ibd` | ~5s | Compact headline: `dominant`, confirm pace, queues, BQ/hole/peers, `load`/`script`/`write`, `class_c`, `tip_flush_wait`, `spend`, RSS |
 | `ibd: perf_full {json}` | DEBUG | `ibd` | ~30s or slow | Full `IbdPerfSample`: every retained stage timer, RSS split, `work`/`owned`/`conf_pipe`. Zeros are included; `load_ms` is pin+assemble only |
 | `store: spend delta gen=` | INFO | — | per checkpoint | Compact checkpoint summary: `gen`, `since_ms`, new/dense bytes, carried, segments, written, `notes_ram`, `total_ms` |
-| `store: spend delta … timing` | DEBUG (INFO when slow) | `store` | per checkpoint | Detailed checkpoint timing. Promoted to INFO when `total_ms >= 1000` or body+segment syncs >= 500ms |
+| `store: spend delta … timing` | DEBUG | `store` | per checkpoint | Detailed checkpoint timing, plus `bytes`, `live`, `spent_body`, the lifetime counters, and `written_per_body_permille` |
+| `store: spend delta open` | INFO | — | once, at open | `segments`, `bytes`, `live`, `spent_body`, `written`, `records`, `idx`, `folded`, `fold_records`, `notes_ram` |
 
 Default INFO is `ibd: progress` plus the compact spend checkpoint line. `--log-level debug` adds the compact/full JSON and the DEBUG checkpoint detail. `logging exclude ["ibd"]` hides the perf lines while leaving INFO intact; `logging exclude ["store"]` hides the checkpoint detail. `tip: accept` is the same kind of JSON line at DEBUG; `tip: best` stays INFO. Pipeline roles: [`docs/concurrency.md`](../concurrency.md). Head files: [`docs/heads.md`](../heads.md).
 

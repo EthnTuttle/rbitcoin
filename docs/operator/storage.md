@@ -129,11 +129,13 @@ checkpoint at the cap peaks near 170 MiB of notes, and more when a failed
 checkpoint left sorted notes behind. `notes_ram` is logged after the
 commit and does not show that peak.
 
-Every checkpoint logs two lines:
+Every checkpoint logs a compact INFO summary and a DEBUG timing line
+(category `store`). Open logs the size totals once, at INFO:
 
 ```text
-store: spend delta gen=… new_record_bytes=… dense_record_bytes=… folded_segments=… carried=… carried_bytes=… durable=… folds_through=… reclaim_below_permille=… segments=… bytes=… live=… spent_body=… written=… records=… idx=… folded=… fold_records=… written_per_body_permille=… notes_ram=…
-store: spend delta gen=… timing total_ms=… since_ms=… sealed_pages=… sealed_edges=… merge_reads=… merge_read_bytes=… merge_ms=… hot_folds=… hot_fold_record_bytes=… dense_kept_gen=… dense_kept_tail=… reclaim_read_bytes=… reclaim_read_ms=… folded_now=… dropped=… fold_rounds=… fold_compose_ms=… fold_file_ms=… body_write_ms=… body_sync_ms=… record_bytes=… seg_write_ms=… seg_sync_ms=… idx_entries=… idx_write_ms=… idx_sync_ms=… commit_ms=… install_ms=… unlink_ms=…
+store: spend delta gen=… since_ms=… new_record_bytes=… dense_record_bytes=… carried=… segments=… written=… notes_ram=… total_ms=…
+store: spend delta gen=… timing total_ms=… since_ms=… sealed_pages=… sealed_edges=… merge_reads=… merge_read_bytes=… merge_ms=… hot_folds=… hot_fold_record_bytes=… dense_kept_gen=… dense_kept_tail=… reclaim_read_bytes=… reclaim_read_ms=… folded_now=… dropped=… fold_rounds=… fold_compose_ms=… fold_file_ms=… body_write_ms=… body_sync_ms=… record_bytes=… seg_write_ms=… seg_sync_ms=… idx_entries=… idx_write_ms=… idx_sync_ms=… commit_ms=… install_ms=… unlink_ms=… folded_segments=… carried_bytes=… durable=… folds_through=… reclaim_below_permille=… bytes=… live=… spent_body=… records=… idx=… folded=… fold_records=… written_per_body_permille=…
+store: spend delta open segments=… bytes=… live=… spent_body=… written=… records=… idx=… folded=… fold_records=… notes_ram=…
 ```
 
 `bytes` is the delta on disk and `spent_body` the published `spent.body` length.
@@ -146,13 +148,12 @@ the records this checkpoint copied forward; they count in `records`.
 datadir was created (record bytes, directory bytes, and the composed pages a
 fold wrote, to `spent.body` and, for a page a fold already wrote, to `spent.delta/fold` first), and `written_per_body_permille` is that total per thousand
 bytes of `spent.body`. `notes_ram` is the RAM the open and sealed slot notes
-allocate. Open logs the same totals once.
+allocate. `bytes`, `live`, `spent_body`, `records`, `idx`, `folded`, and
+`fold_records` are on the timing line and on open. `written_per_body_permille`
+is only on the timing line. The compact summary has `segments`, `written`,
+and `notes_ram`, and not those size fields.
 
-A checkpoint emits one compact INFO line:
-`store: spend delta gen= since_ms= new_record_bytes= dense_record_bytes=
-carried= segments= written= notes_ram= total_ms=`. The detailed `timing` line
-(category `store`) is DEBUG for a fast checkpoint and INFO when `total_ms >=
-1000` or `body_sync_ms + seg_sync_ms >= 500`. The `timing` line is one
+The `timing` line is one
 checkpoint: `since_ms` since the previous one started, the sealed pages and
 slot notes, the preads and bytes that read back the committed records they
 merge into (records touching in a segment share one pread), `hot_folds`

@@ -303,19 +303,6 @@ pub struct CheckpointReport {
     pub total_ms: u64,
 }
 
-/// A checkpoint's detail line is INFO when it is this slow in total.
-pub const CHECKPOINT_SLOW_TOTAL_MS: u64 = 1_000;
-/// A checkpoint's detail line is INFO when its body and segment syncs
-/// together take this long.
-pub const CHECKPOINT_SLOW_SYNC_MS: u64 = 500;
-
-/// Whether the detailed checkpoint line belongs at INFO rather than DEBUG.
-#[doc(hidden)]
-pub fn checkpoint_detail_is_info(r: &CheckpointReport) -> bool {
-    r.total_ms >= CHECKPOINT_SLOW_TOTAL_MS
-        || r.body_sync_ms.saturating_add(r.seg_sync_ms) >= CHECKPOINT_SLOW_SYNC_MS
-}
-
 fn ms_since(t: Instant) -> u64 {
     t.elapsed().as_millis() as u64
 }
@@ -2672,11 +2659,7 @@ impl SpendPageLog {
             s.fold_records,
             s.written().saturating_mul(1000) / body_len.max(1)
         );
-        if checkpoint_detail_is_info(r) {
-            rbitcoin_log::info!("store: {detail}");
-        } else {
-            rbitcoin_log::debug!(Store, "{detail}");
-        }
+        rbitcoin_log::debug!(Store, "{detail}");
     }
 
     /// Reclaim eligible segments, sparsest first, while their live share is
