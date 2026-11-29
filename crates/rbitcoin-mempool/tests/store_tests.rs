@@ -266,10 +266,12 @@ fn schema2_bad_slot_range_is_corrupt() {
     let tx = tiny_tx();
     let tid = tx.compute_txid();
     let range_err = "legacy live slot body range";
-    for (len, want) in [
-        (None, range_err),
-        (Some(V1_BODY_PREFIX - 1), range_err),
-        (Some(V1_BODY_PREFIX), "packed live short"),
+    // An offset near `u64::MAX` must not wrap past the range check.
+    for (body_off, len, want) in [
+        (None, None, range_err),
+        (None, Some(V1_BODY_PREFIX - 1), range_err),
+        (None, Some(V1_BODY_PREFIX), "packed live short"),
+        (Some(u64::MAX - 7), Some(V1_BODY_PREFIX), range_err),
     ] {
         let dir = tmp_dir();
         {
@@ -293,6 +295,9 @@ fn schema2_bad_slot_range_is_corrupt() {
         let off = SLOTS_HEADER + 12;
         let len = len.unwrap_or(body_len); // body_off > 0, so off+len > logical
         slots[off..off + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        if let Some(body_off) = body_off {
+            slots[off - 8..off].copy_from_slice(&body_off.to_le_bytes());
+        }
         fs::write(dir.join("slots"), slots).unwrap();
         let r = Mempool::open_or_create(&dir).err();
         assert!(
@@ -625,6 +630,102 @@ fn truncated_flush_mark_is_quarantined_with_the_sidecar() {
         "the quarantine keeps the unreadable mark as it was"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A persisted record whose input, output or witness count runs past its
+/// bytes is moved aside, and the pool opens empty (#2116). The witness count
+/// once sized an allocation and aborted startup with a capacity overflow.
+#[test]
+fn a_corrupt_record_count_opens_an_empty_pool() {
+    let mut tx = tiny_tx();
+    tx.input[0].previous_output = bitcoin::OutPoint::new(Txid::from_byte_array([0x21; 32]), 0);
+    tx.input[0].witness.push([0xAA; 16]);
+    let tid = tx.compute_txid();
+    // The fixed prefix is 104 B, then the counts, the vin flags, prev txid
+    // and a one-byte vout, then the witness item count.
+    for at in [104, 105, 104 + 2 + 1 + 32 + 1] {
+        let dir = tmp_dir();
+        {
+            let mut mp = Mempool::open_or_create(&dir).unwrap();
+            mp.append_live_tx(&tx, &tid, &tx.compute_wtxid(), 1, 400, 0, 1, &[])
+                .unwrap();
+            mp.flush().unwrap();
+        }
+        rewrite_one_record(&dir, |rec| {
+            assert_eq!(rec[at], 1, "byte {at} is a one-byte count");
+            let mut huge = vec![0xFF];
+            huge.extend_from_slice(&u64::MAX.to_le_bytes());
+            rec.splice(at..=at, huge);
+        });
+        let mp = rbitcoin_mempool::ActiveMempool::open_with_limit_persist(
+            &dir,
+            rbitcoin_mempool::DEFAULT_MAX_MEMPOOL_WEIGHT,
+            true,
+        )
+        .expect("a corrupt count is moved aside");
+        assert_eq!(mp.live_count(), 0, "count at byte {at}");
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|ent| ent.ok())
+                .any(|ent| ent.file_name().to_string_lossy().starts_with("torn-")),
+            "count at byte {at}: the sidecar is moved aside"
+        );
+    }
+}
+
+/// A `meta` whose slot capacity is past [`MAX_SLOT_CAP`] is moved aside, and
+/// the pool opens empty. With `slots` missing, open once built a table of
+/// that size.
+#[test]
+fn an_oversized_meta_slot_cap_opens_an_empty_pool() {
+    let tx = tiny_tx();
+    let tid = tx.compute_txid();
+    let dir = tmp_dir();
+    {
+        let mut mp = Mempool::open_or_create(&dir).unwrap();
+        mp.append_live_tx(&tx, &tid, &tx.compute_wtxid(), 1, 400, 0, 1, &[])
+            .unwrap();
+        mp.flush().unwrap();
+    }
+    let mut meta = fs::read(dir.join("meta")).unwrap();
+    meta[16..20].copy_from_slice(&(MAX_SLOT_CAP + 1).to_le_bytes());
+    fs::write(dir.join("meta"), meta).unwrap();
+    fs::remove_file(dir.join("slots")).unwrap();
+    let mp = rbitcoin_mempool::ActiveMempool::open_with_limit_persist(
+        &dir,
+        rbitcoin_mempool::DEFAULT_MAX_MEMPOOL_WEIGHT,
+        true,
+    )
+    .expect("an oversized slot_cap is moved aside");
+    assert_eq!(mp.live_count(), 0);
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|ent| ent.ok())
+            .any(|ent| ent.file_name().to_string_lossy().starts_with("torn-")),
+        "the sidecar is moved aside"
+    );
+}
+
+/// Apply `edit` to the one LIVE record under a closed pool at `dir` and
+/// rewrite its slot and the body length to match.
+fn rewrite_one_record(dir: &Path, edit: impl FnOnce(&mut Vec<u8>)) {
+    let mut slots = fs::read(dir.join("slots")).unwrap();
+    let mut body = fs::read(dir.join("tx.body")).unwrap();
+    let off = SLOTS_HEADER;
+    assert_eq!(slots[off], SLOT_LIVE);
+    let b_off = u64::from_le_bytes(slots[off + 4..off + 12].try_into().unwrap()) as usize;
+    let b_len = u32::from_le_bytes(slots[off + 12..off + 16].try_into().unwrap()) as usize;
+    let mut rec = body[b_off..b_off + b_len].to_vec();
+    edit(&mut rec);
+    slots[off + 12..off + 16].copy_from_slice(&(rec.len() as u32).to_le_bytes());
+    body.truncate(b_off);
+    body.extend_from_slice(&rec);
+    let len = body.len() as u64;
+    body[8..16].copy_from_slice(&len.to_le_bytes());
+    fs::write(dir.join("tx.body"), body).unwrap();
+    fs::write(dir.join("slots"), slots).unwrap();
 }
 
 /// A full flush that commits B in A's reused slot retires A's queued death,
@@ -1772,9 +1873,18 @@ fn open_or_init_meta_reads_written_fields_and_rejects_bad_files() {
     write_meta_bytes(&mut buf, 1, 0, 0);
     fs::write(&path, buf).unwrap();
     match open_or_init_meta(&path) {
-        Err(MempoolError::Corrupt(m)) => assert!(m.contains("slot_cap zero"), "{m}"),
+        Err(MempoolError::Corrupt(m)) => assert!(m.contains("slot_cap range"), "{m}"),
         Err(err) => panic!("{err}"),
         Ok(_) => panic!("zero slot_cap opened"),
+    }
+    // Growth stops at MAX_SLOT_CAP, and a missing `slots` is created at
+    // this size, so a larger one is a torn meta, not a table to allocate.
+    write_meta_bytes(&mut buf, 1, MAX_SLOT_CAP + 1, 0);
+    fs::write(&path, buf).unwrap();
+    match open_or_init_meta(&path) {
+        Err(MempoolError::Corrupt(m)) => assert!(m.contains("slot_cap range"), "{m}"),
+        Err(err) => panic!("{err}"),
+        Ok(_) => panic!("slot_cap past MAX_SLOT_CAP opened"),
     }
     let mut junk = [0u8; META_LEN];
     junk[0..4].copy_from_slice(b"BAD!");

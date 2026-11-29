@@ -636,7 +636,9 @@ impl Mempool {
             let rec = slot_rec(&self.slots, off);
             let body_off = le_u64!(rec, 4);
             let body_len = le_u32!(rec, 12) as usize;
-            if body_off as usize + body_len > logical || body_len < V1_BODY_PREFIX {
+            if live_slot_past_body(body_off, body_len as u64, logical as u64)
+                || body_len < V1_BODY_PREFIX
+            {
                 return Err(MempoolError::Corrupt("legacy live slot body range"));
             }
             let rec = &self.body[body_off as usize..body_off as usize + body_len];
@@ -1821,8 +1823,8 @@ pub fn open_or_init_meta(path: &Path) -> Result<(File, u64, u32, u32, u16), Memp
         let generation = le_u64!(buf, 8);
         let slot_cap = le_u32!(buf, 16);
         let live_count = le_u32!(buf, 20);
-        if slot_cap == 0 {
-            return Err(MempoolError::Corrupt("slot_cap zero"));
+        if !(1..=MAX_SLOT_CAP).contains(&slot_cap) {
+            return Err(MempoolError::Corrupt("slot_cap range"));
         }
         Ok((file, generation, slot_cap, live_count, schema))
     } else {
