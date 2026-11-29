@@ -185,6 +185,9 @@ pub struct HeaderWalk {
     /// The path top the open probe asked headers after; none when it asked
     /// from the confirmed tip.
     pub probe_top: Option<(u32, BlockHash)>,
+    /// One checkpoint replay so confirm can extend this unproven lead.
+    /// Not written to `header.adopt`.
+    pub witness_lead: WitnessLead,
     /// The one in-flight headers ask. Not written to `header.adopt`.
     pub walk: Lane,
     /// Expired asks. Not written to `header.adopt`.
@@ -748,6 +751,47 @@ pub fn note_block_inv(st: &mut IbdWorkState, peer: usize) {
 /// is probed again.
 const PROBE_AHEAD: u32 = 4_096;
 
+/// One replay of a checkpoint another peer supplied, so the unproven lead
+/// can move. Process-local, like a probe.
+#[derive(Clone, Debug)]
+pub struct WitnessLead {
+    /// `lead_from` this attempt belongs to.
+    pub matched: Option<u32>,
+    /// Checkpoint height the reply has to pass through.
+    pub target: u32,
+    /// Previous checkpoint hash. The reply starts after it.
+    pub locator: BlockHash,
+    /// Peer not yet asked.
+    pub owed: Option<usize>,
+    /// Ask already sent.
+    pub open: Option<usize>,
+    tried: HashSet<usize>,
+    exhausted: bool,
+}
+
+impl Default for WitnessLead {
+    fn default() -> Self {
+        Self {
+            matched: None,
+            target: 0,
+            locator: BlockHash::from_byte_array([0; 32]),
+            owed: None,
+            open: None,
+            tried: HashSet::new(),
+            exhausted: false,
+        }
+    }
+}
+
+impl WitnessLead {
+    fn retire(&mut self) {
+        *self = Self {
+            matched: self.matched,
+            ..Self::default()
+        };
+    }
+}
+
 /// Ask one block peer for headers, so block getdata follows what it holds:
 /// one that has not announced a chain (Core starts header sync with each
 /// peer), or one whose record no longer decides the next blocks. One probe
@@ -838,6 +882,12 @@ pub fn forget_walk_peer(st: &mut IbdWorkState, peer: usize) {
     if st.header_walk.probe_open == Some(peer) {
         st.header_walk.probe_open = None;
         st.header_walk.probe_top = None;
+    }
+    let lead = &mut st.header_walk.witness_lead;
+    if lead.owed == Some(peer) || lead.open == Some(peer) {
+        lead.owed = None;
+        lead.open = None;
+        lead.tried.insert(peer);
     }
 }
 
@@ -962,8 +1012,8 @@ pub enum HeaderPoll {
     Wait,
 }
 
-/// A block inv or a probe is waiting, or an open probe is past its window,
-/// and the walk lane is not already in flight.
+/// A block inv, a probe, or a checkpoint replay is waiting, or an open
+/// probe is past its window, and the walk lane is not already in flight.
 ///
 /// An in-flight ask keeps the challenge until the lane clears. The poll
 /// must not call `send_getheaders` on every block event during that window.
@@ -975,7 +1025,11 @@ pub fn inv_challenge_due(st: &IbdWorkState) -> bool {
 /// or expire. Either keeps the lane.
 fn probe_or_challenge_owed(st: &IbdWorkState) -> bool {
     let walk = &st.header_walk;
-    walk.challenge.is_some() || walk.probe.is_some() || walk.probe_open.is_some()
+    walk.challenge.is_some()
+        || walk.probe.is_some()
+        || walk.probe_open.is_some()
+        || walk.witness_lead.owed.is_some()
+        || walk.witness_lead.open.is_some()
 }
 
 /// The queue still has room, or a gap / look-ahead still needs headers.
@@ -3189,6 +3243,15 @@ pub fn expire_header_ask(st: &mut IbdWorkState) -> Option<usize> {
         }
         return None;
     }
+    if st.header_walk.witness_lead.open == Some(peer) {
+        st.header_walk.witness_lead.open = None;
+        st.header_walk.witness_lead.tried.insert(peer);
+        let _ = take_asked_tip(st, peer);
+        if n >= HEADER_MISS_DISCONNECT {
+            finish_header_timeout(st, peer);
+        }
+        return None;
+    }
     if st.header_walk.challenge_open == Some(peer) {
         st.header_walk.challenge_open = None;
         st.header_walk.challenge_external = false;
@@ -3380,6 +3443,21 @@ pub fn arm_header_ask(
             return Ok(true);
         }
         st.header_walk.challenge_external = false;
+    }
+    if let Some((peer, locator)) = take_witness(st) {
+        let sent = super::dial::request_headers_from(
+            &st.slots,
+            peer,
+            &mut st.header_req_seq,
+            vec![locator],
+        )?;
+        if sent {
+            note_lane(st, peer);
+            note_ask(st, peer, None);
+            st.header_walk.witness_lead.open = Some(peer);
+            return Ok(true);
+        }
+        st.header_walk.witness_lead.tried.insert(peer);
     }
     if let Some(peer) = take_probe(st) {
         // After the path top alone: a reply that builds on it shows the
@@ -4469,6 +4547,7 @@ pub fn parse_adopt(bytes: &[u8]) -> Option<HeaderWalk> {
         probe: None,
         probe_open: None,
         probe_top: None,
+        witness_lead: WitnessLead::default(),
         walk: Lane::default(),
         header_misses: HashMap::new(),
         asked_tips: HashMap::new(),
@@ -4569,6 +4648,139 @@ pub fn unproven_offer_bounds(st: &IbdWorkState) -> UnprovenOfferBounds {
 #[doc(hidden)]
 pub fn unproven_confirm_limit(st: &IbdWorkState) -> Option<u32> {
     unproven_offer_bounds(st).height_limit
+}
+
+/// Queue one checkpoint replay when confirm is 75% through the current lead.
+///
+/// `tip` is the confirmed height. The reply is not a walk batch. A match
+/// moves the witness to the checkpoint at the current cap, and the next cap
+/// is that height plus another [`UNPROVEN_LEAD_BLOCKS`].
+#[doc(hidden)]
+pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32) {
+    let bounds = unproven_offer_bounds(st);
+    let Some(cap) = bounds.height_limit else {
+        st.header_walk.witness_lead = WitnessLead::default();
+        return;
+    };
+    let matched = bounds.lead_from;
+    if st.header_walk.witness_lead.matched != Some(matched) {
+        st.header_walk.witness_lead = WitnessLead {
+            matched: Some(matched),
+            ..WitnessLead::default()
+        };
+    }
+    let lead = &st.header_walk.witness_lead;
+    if lead.owed.is_some() || lead.open.is_some() || lead.exhausted {
+        return;
+    }
+    if tip.saturating_sub(matched).saturating_mul(4) < UNPROVEN_LEAD_BLOCKS.saturating_mul(3) {
+        return;
+    }
+    let Some((target, locator)) = witness_window(&st.header_walk, matched, cap) else {
+        st.header_walk.witness_lead.exhausted = true;
+        return;
+    };
+    let tried = st.header_walk.witness_lead.tried.clone();
+    let Some(peer) = witness_peer(st, target, &tried) else {
+        st.header_walk.witness_lead.exhausted = true;
+        return;
+    };
+    let lead = &mut st.header_walk.witness_lead;
+    lead.target = target;
+    lead.locator = locator;
+    lead.owed = Some(peer);
+}
+
+/// Highest checkpoint at or below the cap, named by the checkpoint before it.
+fn witness_window(walk: &HeaderWalk, matched: u32, cap: u32) -> Option<(u32, BlockHash)> {
+    let checkpoints = &walk.checkpoints;
+    let mut target_i = None;
+    for (i, checkpoint) in checkpoints.iter().enumerate() {
+        if checkpoint.height > matched && checkpoint.height <= cap {
+            target_i = Some(i);
+        }
+    }
+    let i = target_i?;
+    let target = &checkpoints[i];
+    let (prev_height, prev_hash) =
+        if let Some(prev) = i.checked_sub(1).and_then(|j| checkpoints.get(j)) {
+            (prev.height, prev.hash)
+        } else {
+            (walk.base_height, walk.base_hash?)
+        };
+    let gap = target.height.saturating_sub(prev_height);
+    if gap == 0 || gap > rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32 {
+        return None;
+    }
+    target.supplied_by?;
+    Some((target.height, prev_hash))
+}
+
+fn witness_peer(st: &IbdWorkState, target: u32, tried: &HashSet<usize>) -> Option<usize> {
+    let supplier = st
+        .header_walk
+        .checkpoints
+        .iter()
+        .rev()
+        .find(|c| c.height == target)?
+        .supplied_by?;
+    st.slots.iter().find_map(|slot| {
+        let free = slot.alive
+            && slot.peer_height >= target
+            && slot.net != supplier
+            && !tried.contains(&slot.id)
+            && !walk_busy(&st.header_walk, slot.id)
+            && st.header_walk.probe != Some(slot.id)
+            && st.header_walk.probe_open != Some(slot.id)
+            && st
+                .header_walk
+                .asked_tips
+                .get(&slot.id)
+                .is_none_or(|queued| queued.is_empty());
+        free.then_some(slot.id)
+    })
+}
+
+fn take_witness(st: &mut IbdWorkState) -> Option<(usize, BlockHash)> {
+    let lead = &mut st.header_walk.witness_lead;
+    let peer = lead.owed.take()?;
+    Some((peer, lead.locator))
+}
+
+/// The open checkpoint replay. A bad proof is left for the walk to punish.
+/// Any other reply is consumed, so it cannot move the tip or the reservation.
+#[doc(hidden)]
+pub fn answer_witness_ask(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    peer: usize,
+    headers: &[Header],
+) -> bool {
+    if st.header_walk.witness_lead.open != Some(peer) {
+        return false;
+    }
+    if headers
+        .iter()
+        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
+    {
+        return false;
+    }
+    let _ = take_asked_tip(st, peer);
+    let _ = take_header_ask(st, peer);
+    let matched = st.header_walk.witness_lead.matched;
+    st.header_walk.witness_lead.open = None;
+    let linked = pow_linked(headers);
+    note_header_witness(st, hub, peer, HeaderAsk::InWindow, headers, linked);
+    let raised = st
+        .header_walk
+        .witness_height
+        .is_some_and(|height| matched.is_none_or(|start| height > start));
+    if raised {
+        st.header_walk.witness_lead.retire();
+    } else {
+        st.header_walk.witness_lead.tried.insert(peer);
+    }
+    true
 }
 
 /// Add Class A bytes for a block confirmed above the matched height.

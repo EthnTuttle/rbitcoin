@@ -1009,6 +1009,7 @@ pub async fn ibd_cancellable(
                 hub.clear_header_inv_challenge();
             }
             header_walk::probe_unprobed_peer(st, hub.as_ref());
+            header_walk::queue_witness_extension(st, hub.tip_height().unwrap_or(0));
             let challenge_due = header_walk::inv_challenge_due(st);
             if cadence.headers_due(now_cadence, path_empty, challenge_due) {
                 let live = st.ordered_set.len();

@@ -655,7 +655,9 @@ pub fn plan_header_batch(
         challenger_work_before: st.header_walk.challenger.as_ref().map(|ch| ch.tip.work),
         outer_len: headers.len(),
     };
-    if answer_probe(st, hub, peer, &headers) {
+    if super::header_walk::answer_witness_ask(st, hub, peer, &headers)
+        || answer_probe(st, hub, peer, &headers)
+    {
         return (mark, HeaderPlan::Done);
     }
     if mark.outer_len > 0 {
