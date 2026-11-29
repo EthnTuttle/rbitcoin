@@ -68,48 +68,12 @@ assert_ok "macos-test caches workspace crates under a new key" bash -c '
   job=$1
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+cache-workspace-crates: \"true\"$"
   printf "%s\n" "$job" | grep -Eq "^[[:space:]]+prefix-key: v2-ws$"
-  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+run: \\./scripts/macos-test-freshen\\.sh$"
-  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+run: \\./scripts/macos-test-freshen\\.sh save$"
-  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+path: target/macos-src\\.sha$"
-  printf "%s\n" "$job" | grep -Fq "macos-test-freshen.sh hash"
+  # A stamp saved after a rebuild can describe sources the workspace cache
+  # never stored. Rewinding checkout mtimes onto that cache runs stale tests.
+  if printf "%s\n" "$job" | grep -Eq "macos-test-freshen|macos-src"; then
+    exit 1
+  fi
 ' _ "$(macos_test_job)"
-
-assert_ok "a matching source stamp freshens artifacts and a change does not" bash -c '
-  set -euo pipefail
-  root=$1; script=$2
-  mkdir -p "$root/crates/pkg" "$root/target/dev/deps"
-  printf "fn x() {}\n" >"$root/crates/pkg/lib.rs"
-  printf "[package]\nname = \"pkg\"\n" >"$root/crates/pkg/Cargo.toml"
-  printf "[workspace]\n" >"$root/Cargo.toml"
-  printf "lock\n" >"$root/Cargo.lock"
-  old="$root/target/dev/deps/lib.rlib"
-  ref="$root/ref"
-  : >"$old"
-  touch -d "@0" "$old" "$ref"
-  export RBTC_FRESHEN_ROOT="$root" RBTC_FRESHEN_TARGET="$root/target/dev"
-  bash "$script" save
-  # rust-cache cleans target/dev before upload and does not upload on a
-  # full hit. The stamp has to live outside that directory.
-  test -f "$root/target/macos-src.sha"
-  rm -rf "$root/target/dev"
-  mkdir -p "$root/target/dev/deps"
-  : >"$old"
-  python3 -c "import os,sys; os.utime(sys.argv[1], (0, 0))" "$old"
-  test -f "$root/target/macos-src.sha"
-  python3 -c "import os,sys; os.utime(sys.argv[1], (2000000000, 2000000000))" "$root/crates/pkg/lib.rs"
-  bash "$script"
-  src_mtime=$(python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$root/crates/pkg/lib.rs")
-  test "$src_mtime" -lt 2000000000
-  # Touching cached artifacts makes a later dependency newer than the crate
-  # that uses it, so cargo rebuilds the crate. The rlib stays put.
-  rlib_mtime=$(python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$old")
-  test "$rlib_mtime" = 0
-  printf "fn x() { let _ = 1; }\n" >"$root/crates/pkg/lib.rs"
-  python3 -c "import os,sys; os.utime(sys.argv[1], (2000000000, 2000000000))" "$root/crates/pkg/lib.rs"
-  bash "$script"
-  src_mtime=$(python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$root/crates/pkg/lib.rs")
-  test "$src_mtime" = 2000000000
-' _ "$WORK/fresh-src" "$ROOT/scripts/macos-test-freshen.sh"
 
 assert_ok "macos-test ram disk step writes TMPDIR" bash -c '
   body=$1; root=$2; envfile=$3; pathbin=$4

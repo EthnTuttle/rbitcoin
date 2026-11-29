@@ -288,25 +288,15 @@ jobs:
       # Workspace crates are about two minutes of this job. Other jobs
       # leave them out of the cache so a source edit does not thrash it.
       # v2-ws is a new entry. v1-ws is already full, and a full hit does
-      # not upload again. The source stamp is a separate cache: rust-cache
-      # cleans target/dev before upload, so a file there does not survive.
+      # not upload again. Do not rewind checkout mtimes onto this cache:
+      # a later source edit still hits it, and the restored binaries
+      # would not match that edit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos-26-test
           prefix-key: v2-ws
           workspaces: ". -> target/dev"
           cache-workspace-crates: "true"
-      - id: workspace-src
-        run: echo "sha=$(./scripts/macos-test-freshen.sh hash)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/macos-src.sha
-          key: macos-test-src-${{ steps.workspace-src.outputs.sha }}
-      # Checkout stamps sources at now. Rewind those mtimes only when
-      # the source hash still matches the cached stamp. Touching the
-      # restored tree makes a dependency newer than its crate.
-      - name: freshen cached crates
-        run: ./scripts/macos-test-freshen.sh
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
@@ -321,8 +311,6 @@ jobs:
           echo "TMPDIR=$mount" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes
-      - name: stamp workspace sources
-        run: ./scripts/macos-test-freshen.sh save
 
   # NixOS module eval. It reads no suite artifact, so it waits for qc
   # only. coverage does not need this job.
