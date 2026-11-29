@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # macos-test restores workspace crates from a cache. Checkout stamps
-# sources at now, which is newer than those artifacts, so cargo would
-# rebuild them. When the source hash matches the stamp saved with the
-# cache, touch the tree so cargo keeps it. A different hash leaves the
-# old times in place and cargo rebuilds.
+# sources at now, which is newer than the cached dep-info, so cargo
+# rebuilds them. When the source hash matches the stamp saved with the
+# cache, rewind those sources so they are older than the dep-info. A
+# different hash leaves the checkout times in place and cargo rebuilds.
+#
+# Do not touch the cached tree. Touching it in directory order makes a
+# dependency newer than the crate that uses it, and cargo rebuilds that
+# crate.
 #
 # The stamp is target/dev/CACHEDIR.TAG. The pinned rust-cache post step
 # deletes every other file in that directory before upload, and a full
@@ -13,6 +17,8 @@ set -euo pipefail
 root="${RBTC_FRESHEN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 target="${RBTC_FRESHEN_TARGET:-$root/target/dev}"
 stamp="$target/CACHEDIR.TAG"
+# Older than any dep-info written by a real cargo build.
+rewind_mtime=1
 
 source_hash() {
   local src="" list
@@ -29,6 +35,29 @@ source_hash() {
     awk '{ print $1 }'
 }
 
+rewind_sources() {
+  python3 - "$root" "$rewind_mtime" <<'PY'
+import os
+import sys
+
+root = sys.argv[1]
+when = int(sys.argv[2])
+files = []
+crates = os.path.join(root, "crates")
+if os.path.isdir(crates):
+    for dirpath, _dirs, names in os.walk(crates):
+        for name in names:
+            if name.endswith(".rs") or name == "Cargo.toml":
+                files.append(os.path.join(dirpath, name))
+for name in ("Cargo.toml", "Cargo.lock"):
+    path = os.path.join(root, name)
+    if os.path.isfile(path):
+        files.append(path)
+for path in files:
+    os.utime(path, (when, when))
+PY
+}
+
 if [[ "${1:-}" == save ]]; then
   mkdir -p "$target"
   source_hash >"$stamp"
@@ -36,8 +65,12 @@ if [[ "${1:-}" == save ]]; then
 fi
 
 if [[ ! -d "$target" || ! -f "$stamp" ]]; then
+  echo "freshen: no-stamp"
   exit 0
 fi
 if [[ "$(source_hash)" == "$(cat "$stamp")" ]]; then
-  find "$target" -exec touch {} +
+  echo "freshen: rewind"
+  rewind_sources
+else
+  echo "freshen: stale"
 fi

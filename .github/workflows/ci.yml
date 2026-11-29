@@ -295,8 +295,9 @@ jobs:
           prefix-key: v2-ws
           workspaces: ". -> target/dev"
           cache-workspace-crates: "true"
-      # Checkout stamps sources at now. Touch restored artifacts only
-      # when their source hash still matches, so a real edit rebuilds.
+      # Checkout stamps sources at now. Rewind those mtimes only when
+      # the source hash still matches the cached stamp. Touching the
+      # restored tree makes a dependency newer than its crate.
       - name: freshen cached crates
         run: ./scripts/macos-test-freshen.sh
       # Tests run init-submodule.sh when the Core data is missing, and the

@@ -92,13 +92,19 @@ assert_ok "a matching source stamp freshens artifacts and a change does not" bas
   find "$root/target/dev" -maxdepth 1 -type f ! -name CACHEDIR.TAG -delete
   test -f "$root/target/dev/CACHEDIR.TAG"
   test ! -f "$root/target/dev/.workspace-src.sha"
+  python3 -c "import os,sys; os.utime(sys.argv[1], (2000000000, 2000000000))" "$root/crates/pkg/lib.rs"
   bash "$script"
-  find "$old" -newer "$ref" | grep -q .
+  src_mtime=$(python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$root/crates/pkg/lib.rs")
+  test "$src_mtime" -lt 2000000000
+  # Touching cached artifacts makes a later dependency newer than the crate
+  # that uses it, so cargo rebuilds the crate. The rlib stays put.
+  rlib_mtime=$(python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$old")
+  test "$rlib_mtime" = 0
   printf "fn x() { let _ = 1; }\n" >"$root/crates/pkg/lib.rs"
-  touch -d "@0" "$old"
+  python3 -c "import os,sys; os.utime(sys.argv[1], (2000000000, 2000000000))" "$root/crates/pkg/lib.rs"
   bash "$script"
-  mtime=$(stat -c %Y "$old")
-  test "$mtime" = 0
+  src_mtime=$(python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))" "$root/crates/pkg/lib.rs")
+  test "$src_mtime" = 2000000000
 ' _ "$WORK/fresh-src" "$ROOT/scripts/macos-test-freshen.sh"
 
 assert_ok "macos-test ram disk step writes TMPDIR" bash -c '
