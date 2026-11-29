@@ -106,7 +106,7 @@ pub fn view_hash(q: &Query) -> ([u8; 32], Height) {
         &json!([sh]),
         |q, rpc_params, view, is_asof| {
             let mut pin_conn = ElectrumConn::new();
-            dispatch_pinned(
+            Ok(dispatch_pinned(
                 "blockchain.scripthash.get_balance",
                 rpc_params,
                 q,
@@ -117,7 +117,7 @@ pub fn view_hash(q: &Query) -> ([u8; 32], Height) {
                 view,
                 is_asof,
                 None,
-            )
+            ))
         },
     );
     assert!(out.is_ok(), "{out:?}");

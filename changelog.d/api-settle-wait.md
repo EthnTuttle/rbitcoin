@@ -6,7 +6,9 @@ Fixed
   That hit Electrum `get_balance` and `listunspent`, Esplora `/utxo`,
   address stats, `/outspend(s)` and the tx routes about once per block. The
   read now waits for the hold to end, up to 5 s, and then answers. A longer
-  hold, or a tip move during the read, still answers "chain view moved".
+  hold, or a tip move during the read, still answers "chain view moved",
+  except that Electrum `get_balance` and `listunspent` read once more on a
+  new sample when the settle check refused them and the tip has moved.
   `/metrics` counts the waits (`rbitcoin_api_settle_waits_total`,
   `_wait_seconds_total`, `_gave_up_total`, `_refused_total`), and a 5 s window
   with a wait or a refusal logs one INFO `api: settle waits=` line.
