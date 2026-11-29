@@ -938,8 +938,9 @@ On open: after tip-window revalidate, one `repair_class_c_above_tip` unstrongs b
 
 A later measurement of this host’s store, on 2026-11-29 at height
 **978,065**, was **762 GiB**. The table below is still the 2026-08-13
-component split (about 730 GiB at height 962,298). Spend deltas keep each
-spend until a background fold, so this store is larger than the 0.9 layout.
+component split (about 730 GiB at height 962,298). The tip is 15,767 blocks
+higher. At the August transaction size that is about 34 GiB of transaction
+data, in line with the 32 GiB increase.
 
 Tip **962,298**, **1,416,970,187** creates, mean packed **502.2 B/tx**,
 ~2.46 in / **2.70 out**. Exact HWM; outs ±2%; witness/in_base split ±10%.
