@@ -5212,8 +5212,53 @@ fn a_marker_that_cannot_be_written_restores_the_allocator() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The commit published, then the marker unlink's directory sync failed and
+/// the marker could not be put back. The allocator must stay on the
+/// published words. Putting the old bump back lets a later append reuse a
+/// slab a head still names.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_marker_unlink_keeps_the_published_allocator() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let key = script_hash(&[0x91]);
+    t.put_create_batch_append(&[rec(script_hash(&[0x90]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    // Marker create, two overflow directory syncs, the body directory, the
+    // overflow directory again, then the marker unlink. Fail that unlink
+    // and the recreate which follows it.
+    rbitcoin_store::io_handle::arm_fail_dir_sync_after(6, 2);
+    let err = t.put_create_batch_append(&[rec(key, 1, 0), rec(key, 2, 0)]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert_eq!(
+        create_fks(&t, &key),
+        vec![1, 2],
+        "the commit did not publish the new key"
+    );
+    let published = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    assert_eq!(published.live_count, before.live_count + 2);
+    t.flush().unwrap();
+    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap_or_else(|e| panic!("a flush rewrote a published allocator: {e}"))
+        .0;
+    assert_eq!(
+        after.live_count, published.live_count,
+        "a failed marker unlink rolled the allocator back over a published commit"
+    );
+    assert_eq!(after.bump, published.bump);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A same-class update of one sealed file syncs that file. An older sealed
 /// file this commit did not write stays unsynced, and the mark still drops.
+#[cfg(debug_assertions)]
 #[test]
 fn a_sealed_append_does_not_sync_an_untouched_overflow_file() {
     let dir = tmp();

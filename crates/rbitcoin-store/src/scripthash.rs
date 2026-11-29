@@ -1997,9 +1997,11 @@ impl ScriptHashTable {
         }
         // Sort and seed only read. A failed read leaves the previous index.
         // A move that does not publish holds the mark until a wipe. When
-        // that mark cannot be written, the allocator returns to the words
-        // from before the move. A published batch drops the mark once it
-        // is synced, unless an earlier unlink still owes a flush.
+        // the commit never started and that mark cannot be written, the
+        // allocator returns to the words from before the move. Once the
+        // commit has started, a later failure leaves the new words in place.
+        // A published batch drops the mark once it is synced, unless an
+        // earlier unlink still owes a flush.
         self.append_staged_creates(recs)
     }
 
@@ -2065,10 +2067,7 @@ impl ScriptHashTable {
             let t_head = std::time::Instant::now();
             let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
             let before = self.ovf_seal_stamp();
-            if let Err(e) = self.commit_staged_batch(&batch, flush_each) {
-                self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
-                return Err(e);
-            }
+            self.commit_staged_batch(&batch, flush_each)?;
             if self.ovf_seal_stamp() != before {
                 retarget_ingest_after_seal(&mut heads);
             }
@@ -2170,10 +2169,24 @@ impl ScriptHashTable {
         batch: &IngestBatch<'_>,
         flush_each: bool,
     ) -> Result<(), StoreError> {
-        self.dirty_publish(|| {
+        // `started` is set only after the mark is up. A failure before that
+        // wrote nothing, so the old allocator can return. After it, heads
+        // and the new header may already be durable: copying the snapshot
+        // back would let a later flush reuse a slab a head still names.
+        let mut started = false;
+        let result = self.dirty_publish(|| {
+            started = true;
             self.land_staged_batch(batch, flush_each)?;
             self.maybe_seal_ingest()
-        })
+        });
+        if result.is_err() {
+            if started {
+                let _ = self.hold_dirty();
+            } else {
+                self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+            }
+        }
+        result
     }
 
     fn land_staged_batch(
