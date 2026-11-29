@@ -311,10 +311,13 @@ impl BlockFilterTable {
         Ok(end)
     }
 
-    /// Open the table under `dir`, or create an empty one.
+    /// Open the table under `dir`, or create an empty one. Only a `meta`
+    /// that is absent starts a new table; a stat error is returned and
+    /// nothing is removed.
     pub fn open_or_create(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = dir.as_ref();
-        if Self::meta_path(dir).is_file() {
+        let meta = Self::meta_path(dir);
+        if meta.try_exists().map_err(|e| StoreError::io(&meta, e))? {
             return Self::open(dir);
         }
         let _ = std::fs::remove_dir_all(Self::idx_dir(dir));

@@ -942,3 +942,29 @@ fn a_rolled_index_stays_behind_the_other_tables_index() {
     );
     assert!(tweak_dirs.body_path(1).is_file());
 }
+
+/// A `meta` that cannot be stat'd is not a missing `meta`. Open refuses and
+/// keeps every filter row; with `meta` readable again the index opens whole.
+#[cfg(unix)]
+#[test]
+fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 1);
+    drop(t);
+    let meta = BlockFilterTable::meta_path(&dir);
+    let aside = dir.join("meta.aside");
+    fs::rename(&meta, &aside).unwrap();
+    // A link to itself: every stat of `meta` fails with ELOOP.
+    std::os::unix::fs::symlink(&meta, &meta).unwrap();
+    match BlockFilterTable::open_or_create(&dir) {
+        Err(StoreError::Io { path, .. }) => assert_eq!(path, meta),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("open_or_create replaced an index it could not stat"),
+    }
+    fs::remove_file(&meta).unwrap();
+    fs::rename(&aside, &meta).unwrap();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(2));
+    assert_eq!(t.filter(Height(1)).unwrap(), Some((vec![1u8; 4], slot(1))));
+}

@@ -454,7 +454,7 @@ fn open_or_create_discards_legacy_files() {
     assert!(SpTweaksTable::legacy_files_present(&dir));
     let t = SpTweaksTable::open_or_create(&dir, Height(0)).unwrap();
     assert!(!SpTweaksTable::legacy_files_present(&dir));
-    assert!(SpTweaksTable::files_present(&dir));
+    assert!(SpTweaksTable::files_present(&dir).unwrap());
     t.put_block(Height(0), &[None]).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -731,7 +731,7 @@ fn a_failed_first_create_is_retried_by_open_or_create() {
     fs::create_dir_all(dirs.body_path(0)).unwrap();
     assert!(SpTweaksTable::create(&dir, Height(5)).is_err());
     assert!(
-        !SpTweaksTable::files_present(&dir),
+        !SpTweaksTable::files_present(&dir).unwrap(),
         "a failed create left meta"
     );
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).expect("the retried create");
@@ -739,4 +739,52 @@ fn a_failed_first_create_is_retried_by_open_or_create() {
     drop(t);
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
     assert_eq!(t.next_height(), Height(6));
+}
+
+/// A path open cannot stat is not a missing path. With `meta` or the body
+/// unreadable, open refuses and unlinks nothing: not the index, not a
+/// leftover single-file body. With both back the index opens whole.
+#[cfg(unix)]
+#[test]
+fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
+    let dir = tmp_dir();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    tweak[32] = 0xab;
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    t.put_block(Height(5), &[Some(tweak)]).unwrap();
+    drop(t);
+    let refused = |want: &Path| match SpTweaksTable::open_or_create(&dir, Height(5)) {
+        Err(StoreError::Io { path, .. }) => assert_eq!(path, want),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("open_or_create replaced an index it could not stat"),
+    };
+    // A link to itself: every stat of it fails with ELOOP.
+    let self_link = |p: &Path| std::os::unix::fs::symlink(p, p).unwrap();
+    let meta = SpTweaksTable::meta_path(&dir);
+    let meta_aside = dir.join("meta.aside");
+    fs::rename(&meta, &meta_aside).unwrap();
+    self_link(&meta);
+    refused(&meta);
+
+    let body = SpTweaksTable::body_dir(&dir);
+    let body_aside = dir.join("body.aside");
+    fs::rename(&body, &body_aside).unwrap();
+    refused(&meta);
+    fs::write(&body, b"leftover").unwrap();
+    refused(&meta);
+    assert!(body.is_file(), "a refused open dropped the leftover body");
+    fs::remove_file(&body).unwrap();
+
+    fs::remove_file(&meta).unwrap();
+    self_link(&body);
+    refused(&body);
+    assert!(SpTweaksTable::seg_dirs(&dir).idx_path(0).is_file());
+    fs::remove_file(&body).unwrap();
+
+    fs::rename(&body_aside, &body).unwrap();
+    fs::rename(&meta_aside, &meta).unwrap();
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    assert_eq!(t.next_height(), Height(6));
+    assert_eq!(t.get_block(Height(5), 1).unwrap(), Some(vec![Some(tweak)]));
 }

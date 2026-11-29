@@ -180,10 +180,15 @@ impl SpTweaksTable {
         SegDirs::new(Self::idx_dir(dir), Self::body_dir(dir), TableKind::SpTweaks)
     }
 
-    pub fn files_present(dir: &Path) -> bool {
-        Self::idx_dir(dir).is_dir()
-            && Self::body_dir(dir).is_dir()
-            && Self::meta_path(dir).is_file()
+    /// `Ok(true)` when `idx/` and `body/` are directories and `meta` is
+    /// present; `Ok(false)` when any of them is missing or a directory is not
+    /// one. A stat error on either directory, or on `meta` under an `idx/`
+    /// directory, is returned.
+    pub fn files_present(dir: &Path) -> Result<bool, StoreError> {
+        let idx = stat(&Self::idx_dir(dir))?.is_some_and(|m| m.is_dir());
+        let body = stat(&Self::body_dir(dir))?.is_some_and(|m| m.is_dir());
+        let meta = idx && stat(&Self::meta_path(dir))?.is_some();
+        Ok(meta && body)
     }
 
     /// Pre-17 single files (not the schema-17 directories).
@@ -245,7 +250,7 @@ impl SpTweaksTable {
                 "sp_tweaks: leftover single-file idx/body (schema 17 uses dirs)",
             ));
         }
-        if !Self::files_present(&dir) {
+        if !Self::files_present(&dir)? {
             return Err(StoreError::Corrupt("sp_tweaks.idx/ missing meta"));
         }
         let meta = TableFile::open(Self::meta_path(&dir), TableKind::ArrayLink)?;
@@ -289,6 +294,8 @@ impl SpTweaksTable {
     /// Open existing dirs, or create empty ones. Leftover single files are dropped.
     pub fn open_or_create(dir: impl AsRef<Path>, origin: Height) -> Result<Self, StoreError> {
         let dir = dir.as_ref();
+        // Before anything is unlinked, so a stat error leaves every file.
+        let present = Self::files_present(dir)?;
         if Self::discard_legacy_files(dir) {
             rbitcoin_log::warn!(
                 "sp_tweaks: dropped leftover single-file idx/body; recreating origin={}",
@@ -297,7 +304,8 @@ impl SpTweaksTable {
         }
         let idx_d = Self::idx_dir(dir);
         let body_d = Self::body_dir(dir);
-        match (Self::files_present(dir), idx_d.exists() || body_d.exists()) {
+        let any_dir = stat(&idx_d)?.is_some() || stat(&body_d)?.is_some();
+        match (present, any_dir) {
             (true, _) => {
                 let t = Self::open(dir)?;
                 if t.origin != origin.0 {
@@ -821,5 +829,14 @@ impl SpTweaksTable {
         }
         self.dirs.drop_after(&mut inner.segs, si + 1);
         Ok(())
+    }
+}
+
+/// `Ok(None)` only when `path` is absent. Any other stat error is returned.
+fn stat(path: &Path) -> Result<Option<std::fs::Metadata>, StoreError> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(StoreError::io(path, e)),
     }
 }
