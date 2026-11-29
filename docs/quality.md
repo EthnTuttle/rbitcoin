@@ -5,11 +5,12 @@ in [`CHANGELOG.md`](../CHANGELOG.md). Peer-node notes:
 [`peer-clients.md`](./peer-clients.md) (do not copy here).
 
 **Last reaudit:** 2026-10-08. Live schema: [`SCHEMA.md`](../SCHEMA.md)
-(`SCHEMA_VERSION = 30`). **Q-64**, **Q-71**, and **Q-72** are off this list:
+(`SCHEMA_VERSION` is 31). **Q-64**, **Q-71**, and **Q-72** are off this list:
 SV2 plans A–C are in tree, and the Talip and Livera indexes are fully
 dispositioned.
 Core functional inventory: [`core-functional.md`](./core-functional.md).
-Findings **001–023** fixed. Nightly fuzz **21** jobs. Nightly mutants,
+Findings index: [`external_findings/README.md`](./external_findings/README.md).
+Nightly fuzz **21** jobs. Nightly mutants,
 8 hour budget split between new code and the backlog, cursor on the
 `mutants-state` branch (not required; owner [`TESTING.md`](../TESTING.md)). Previous:
 2026-09-15.

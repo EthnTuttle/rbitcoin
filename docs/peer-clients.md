@@ -175,7 +175,7 @@ than a TUI.
 | **Explicit reorg log** (`reorg.log` + `getreorghistory`) | Tip-follow already disconnects hopeless forks ([`ibd-memory.md`](./ibd-memory.md)); a durable ring is cheap evidence. | Webhooks / MCP / TUI are satd product, not ours. |
 | **SIGHUP for hot mempool/relay knobs** | Useful once we have more policy flags. | We already log to stdout; do not cargo-cult Core `debug.log` reopen. satd’s split (`SIGHUP` config, `SIGUSR1` TLS) is the right shape **if** we add native TLS. |
 | **Config: unknown keys fatal, unsupported-but-recognized warned** | Honest operator surface. We already lean this way. | Full Core `bitcoin.conf` drop-in is a satd goal, not ours. |
-| **BIP 157/158** | Basic filters are served while `--block-filter-index` is on. [`COMPAT.md`](../COMPAT.md) slots 22–27 are that surface. Neutrino still cannot connect: it does not speak BIP324 ([`lightning.md`](./lightning.md)). | Do not add a v1 listener so Neutrino can attach. |
+| **BIP 157/158** | Basic filters are served while `--block-filter-index` is on. [`COMPAT.md`](../COMPAT.md) slots 22–27 are that surface. Neutrino does not speak BIP324. A private `--net-permission-bind v1@` listener can serve it on loopback or a private address ([`lightning.md`](./lightning.md)). The public listener stays v2. | Do not open a public v1 listener so Neutrino can attach. |
 
 ### From Hornet (clarity), not the UTXO engine
 

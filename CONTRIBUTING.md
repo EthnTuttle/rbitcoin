@@ -163,17 +163,20 @@ engineering.
    [`docs/architecture.md`](./docs/architecture.md), [`SCHEMA.md`](./SCHEMA.md),
    and [`docs/crash-recovery.md`](./docs/crash-recovery.md) over inventing
    new design notes.
-2. Prefer **high-level functional/integration tests** over unit tests
-   ([`TESTING.md`](./TESTING.md)). A branch no peer, client, or operator can
-   trigger is removed rather than covered by a unit.
+2. Follow the four layers in [`TESTING.md`](./TESTING.md). A journey is the
+   default for a session outcome. A unit owns the neighboring inputs once
+   a journey already reaches that function. A branch no peer, client, or
+   operator can trigger is removed rather than covered by a unit.
 3. Every PR must keep production line coverage **≥ 92%** (`LH*100 >= LF*92`).
    Nightly branch coverage stays ≥90% when measured. Same bar as CI via
    `./scripts/coverage.sh`. CRAP `--fail-above 30` with the allowlist in
    `.cargo-crap.toml`. Hold the floor by covering from the surface journey
    or by deleting unreachable lines, not by adding a private-helper test.
 4. Target is **production server-side** node software (wallet backends, etc.).
-   Tip-mode mempool + tx relay are **in scope**; no pruning/GUI/end-user wallet/
-   mining without an explicit plan change.
+   Tip-mode mempool and tx relay are **in scope**. `--prune-seqsigwit`
+   (a 288-block witness window, not Core `-prune`) and regtest `generate`
+   are in scope. Core `-prune`, a GUI, an end-user wallet, and pool mining
+   need an explicit plan change.
 5. Store durability / tip commit: [`docs/crash-recovery.md`](./docs/crash-recovery.md)
    and [`docs/concurrency.md`](./docs/concurrency.md).
 6. Security-sensitive reports go through [`SECURITY.md`](./SECURITY.md), not
@@ -200,10 +203,11 @@ engineering.
    call graphs. Fixture JSON/hex and tests that read **datadir** bytes are
    not this rule. Prefer **one** [true journey](./TESTING.md#true-journeys)
    over a twin unit for the same reject. A `#[test]` that only calls other
-   tests is not a journey. A small unit is only for a consensus or schema
-   result a real peer, client, or operator session cannot reach without an
-   absurd chain. Any other behavior no session can trigger is deleted, not
-   unit-tested. Core functional is nightly, not a substitute for that journey.
+   tests is not a journey. A unit owns the neighborhood of a shipped
+   function a journey already reaches, and the consensus or schema result
+   a session cannot reach without an absurd chain. Behavior no peer,
+   client, or operator can trigger is deleted, not unit-tested. Core
+   functional is nightly, not a substitute for that journey.
 9. **RAM and CPU are design inputs.** This node indexes chain-scale
    structures (tens of millions of keys, hundred-MiB arrays, GiB-class
    heads). Iterating those structures is expensive. Every algorithm should
@@ -372,10 +376,11 @@ The comment to post:
 
 ## Code review checklist
 
-- [ ] Behavior covered by a true journey (or a justified unit whose result
-      is consensus or schema math a real session cannot reach). A behavior
-      no session can trigger is deleted. No caller-of-tests, no twin
-      for the same reject. Core functional is not the PR pin
+- [ ] Behavior covered by a true journey, or by a unit that owns a
+      neighborhood that journey already reaches, or by consensus or schema
+      math a session cannot reach without an absurd chain. A behavior no
+      peer, client, or operator can trigger is deleted. No caller-of-tests,
+      no twin for the same reject. Core functional is not the PR pin
       ([`TESTING.md`](./TESTING.md#true-journeys)).
 - [ ] Core-facing RPC / P2P / Electrum / Esplora: [`COMPAT.md`](./COMPAT.md)
 - [ ] No new silent dead branches
