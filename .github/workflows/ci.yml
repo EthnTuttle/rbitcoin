@@ -292,8 +292,9 @@ jobs:
       # script takes a flock first. macOS has no flock.
       - name: flock
         run: brew install flock
-      # Store still flushes (no skip-flushes feature). A ram disk runs
-      # F_FULLFSYNC and returns, the way Linux CI uses tmpfs.
+      # skip-flushes is on for suites that call the macro. Store does
+      # not, so its F_FULLFSYNC still runs. A ram disk returns from
+      # that flush the way Linux CI uses tmpfs.
       - name: ram disk
         run: |
           mount="$(./scripts/macos-test-ramdisk.sh)"
