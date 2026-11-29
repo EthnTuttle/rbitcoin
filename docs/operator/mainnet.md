@@ -18,9 +18,9 @@ The default store is a full archive. Plan a 1 TB-class disk. One reference
 mainnet store, counted on 2026-11-29 at height 978,065, was **762 GiB**
 with the cold files. The 2026-08-13 count at height 962,298 was about
 **200 GiB** hot and about **730 GiB** with the cold files
-([`SCHEMA.md`](../../SCHEMA.md) census). Spend deltas, which keep each spend
-until a background fold, are why the later total is higher. That count is
-not a quota. The tip has moved.
+([`SCHEMA.md`](../../SCHEMA.md) census). Spend deltas keep each spend until
+a background fold, so this store is larger than the 0.9 layout. That count
+is not a quota. The tip has moved.
 
 The default mainnet milestone is block **966143**, anchored to
 `00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3`
