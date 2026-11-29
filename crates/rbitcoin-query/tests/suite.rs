@@ -38,6 +38,7 @@ mod sp_tweaks;
 mod spend_sync;
 mod stamp;
 mod structure_rule_tests;
+mod take_disconnect;
 mod tip_flush;
 mod trust_peer;
 mod wire_agree_tests;
