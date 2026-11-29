@@ -295,6 +295,13 @@ jobs:
           prefix-key: v1-ws
           workspaces: ". -> target/dev"
           cache-workspace-crates: "true"
+      # Checkout stamps sources at now. Cached dep-info is older, so
+      # cargo rebuilds unchanged crates. Make the cache newer.
+      - name: freshen cached crates
+        run: |
+          if [ -d target/dev ]; then
+            find target/dev -exec touch {} +
+          fi
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
