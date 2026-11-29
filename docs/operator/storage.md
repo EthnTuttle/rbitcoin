@@ -129,7 +129,7 @@ checkpoint at the cap peaks near 170 MiB of notes, and more when a failed
 checkpoint left sorted notes behind. `notes_ram` is logged after the
 commit and does not show that peak.
 
-Every checkpoint logs two lines:
+Every checkpoint logs a compact summary and a timing line:
 
 ```text
 store: spend delta gen=… new_record_bytes=… dense_record_bytes=… folded_segments=… carried=… carried_bytes=… durable=… folds_through=… reclaim_below_permille=… segments=… bytes=… live=… spent_body=… written=… records=… idx=… folded=… fold_records=… written_per_body_permille=… notes_ram=…
@@ -151,8 +151,7 @@ allocate. Open logs the same totals once.
 A checkpoint emits one compact INFO line:
 `store: spend delta gen= since_ms= new_record_bytes= dense_record_bytes=
 carried= segments= written= notes_ram= total_ms=`. The detailed `timing` line
-(category `store`) is DEBUG for a fast checkpoint and INFO when `total_ms >=
-1000` or `body_sync_ms + seg_sync_ms >= 500`. The `timing` line is one
+(category `store`) is DEBUG. The `timing` line is one
 checkpoint: `since_ms` since the previous one started, the sealed pages and
 slot notes, the preads and bytes that read back the committed records they
 merge into (records touching in a segment share one pread), `hot_folds`
