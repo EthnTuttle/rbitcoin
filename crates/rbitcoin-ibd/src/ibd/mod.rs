@@ -532,7 +532,7 @@ pub fn publish_status_snap(
     st: &IbdWorkState,
     hub: &ChainHub,
     board: &StatusBoard,
-    bytes_left: Option<u64>,
+    byte_blocked: bool,
 ) {
     let headers = header_walk::header_status_view(st, hub);
     let peers = st.slots.iter().filter(|s| s.alive).count();
@@ -567,7 +567,7 @@ pub fn publish_status_snap(
             headers: headers.height,
             work: st.header_walk.tip_work(),
             minimum_work,
-            bytes_left,
+            byte_blocked,
             clock_refused: st.header_walk.clock_refused,
         }),
     });
@@ -1026,7 +1026,7 @@ pub async fn ibd_cancellable(
             header_walk::queue_witness_extension(
                 st,
                 hub.tip_height().unwrap_or(0),
-                confirm_feed.unproven_bytes_left(),
+                confirm_feed.byte_lead_holds(),
             );
             let challenge_due = header_walk::inv_challenge_due(st);
             if cadence.headers_due(now_cadence, path_empty, challenge_due) {
@@ -1412,7 +1412,7 @@ pub async fn ibd_cancellable(
                 st,
                 hub.as_ref(),
                 &status_board,
-                confirm_feed.unproven_bytes_left(),
+                confirm_feed.byte_lead_holds(),
             );
             if let Some(p) = st.perms.as_ref() {
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));

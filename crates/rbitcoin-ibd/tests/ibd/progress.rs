@@ -515,7 +515,7 @@ fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
         headers: 120_000,
         work,
         minimum_work: minimum,
-        bytes_left: Some(1),
+        byte_blocked: false,
         clock_refused: false,
     };
     assert_eq!(
@@ -546,7 +546,7 @@ fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
     assert_eq!(
         confirm_hold(&ConfirmHoldView {
             tip: 1_000,
-            bytes_left: Some(0),
+            byte_blocked: true,
             ..at_cap
         }),
         Some(UnprovenHold {
@@ -561,7 +561,7 @@ fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
     assert!(
         confirm_hold(&ConfirmHoldView {
             tip: 0,
-            bytes_left: Some(0),
+            byte_blocked: true,
             ..at_cap
         })
         .is_none(),

@@ -7736,9 +7736,9 @@ fn three_quarters() -> u32 {
 fn a_witness_ask_waits_until_confirm_is_three_quarters_through_the_lead() {
     let (_dir, hub, mut st, mut rx2, _second, locator) = two_batches("unproven-witness-ask");
     let tip = st.header_walk.tip_hash();
-    queue_witness_extension(&mut st, three_quarters() - 1, None);
+    queue_witness_extension(&mut st, three_quarters() - 1, false);
     assert!(st.header_walk.witness_lead.owed.is_none());
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert_eq!(st.header_walk.witness_lead.owed, Some(2));
     note_lane(&mut st, 0);
     assert!(send_getheaders(&mut st, &hub).unwrap());
@@ -7765,7 +7765,7 @@ fn a_matching_witness_reply_extends_the_lead_by_one_window() {
     let (_dir, hub, mut st, mut rx2, second, _locator) = two_batches("unproven-witness-match");
     let tip = st.header_walk.tip_hash();
     let target = st.header_walk.checkpoints.last().unwrap().height;
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     let _ = rx2.try_recv();
     apply(&mut st, &hub, 2, second);
@@ -7779,7 +7779,7 @@ fn a_matching_witness_reply_extends_the_lead_by_one_window() {
     let peer = st.slots.iter().find(|s| s.id == 2).unwrap();
     assert!(!peer.chain.probed());
     assert!(!peer.chain.probe_from_tip());
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(
         st.header_walk.witness_lead.owed.is_none(),
         "the new lead does not ask again at the old three-quarter mark"
@@ -7791,7 +7791,7 @@ fn a_divergent_witness_reply_stays_off_the_walk() {
     let (_dir, hub, mut st, mut rx2, _second, locator_parent) =
         two_batches("unproven-witness-diverge");
     let tip = st.header_walk.tip_hash();
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     let _ = rx2.try_recv();
     let parent = st
@@ -7813,10 +7813,10 @@ fn a_divergent_witness_reply_stays_off_the_walk() {
 fn a_busy_witness_peer_is_asked_once_its_probe_ends() {
     let (_dir, hub, mut st, mut rx2, _second, locator) = two_batches("unproven-witness-busy");
     st.header_walk.probe_open = Some(2);
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
     st.header_walk.probe_open = None;
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert_eq!(st.header_walk.witness_lead.owed, Some(2));
     assert!(send_getheaders(&mut st, &hub).unwrap());
     match rx2
@@ -7836,13 +7836,13 @@ fn a_short_checkpoint_gap_is_not_a_witness_ask() {
     for (i, checkpoint) in st.header_walk.checkpoints.iter_mut().enumerate() {
         checkpoint.height = 50 + i as u32;
     }
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
     let prev = st.header_walk.checkpoints.len() - 2;
     let prev_h = st.header_walk.checkpoints[prev].height;
     st.header_walk.checkpoints.last_mut().unwrap().height =
         prev_h + rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert_eq!(st.header_walk.witness_lead.owed, Some(2));
 }
 
@@ -7850,13 +7850,13 @@ fn a_short_checkpoint_gap_is_not_a_witness_ask() {
 fn a_byte_cap_asks_before_three_quarters_of_the_lead() {
     let (_dir, _hub, mut st, _rx2, _second, locator) = two_batches("unproven-witness-bytes");
     let below = three_quarters() - 1;
-    queue_witness_extension(&mut st, below, Some(1));
+    queue_witness_extension(&mut st, below, false);
     assert!(st.header_walk.witness_lead.owed.is_none());
-    queue_witness_extension(&mut st, below, Some(0));
+    queue_witness_extension(&mut st, below, true);
     assert_eq!(st.header_walk.witness_lead.owed, Some(2));
     assert_eq!(st.header_walk.witness_lead.locator, locator);
     st.header_walk.witness_lead = WitnessLead::default();
-    queue_witness_extension(&mut st, 0, Some(0));
+    queue_witness_extension(&mut st, 0, true);
     assert!(
         st.header_walk.witness_lead.owed.is_none(),
         "a tip still on the match has not spent the lead"
@@ -7893,20 +7893,20 @@ fn a_restart_above_the_cap_asks_for_the_header_inside_the_lead() {
     for slot in &mut st.slots {
         slot.peer_height = u32::MAX;
     }
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(
         st.header_walk.witness_lead.owed.is_none(),
         "a locator the reply cannot resolve is not an ask"
     );
     st.record_height(locator_hash, locator_height);
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert_eq!(st.header_walk.witness_lead.owed, Some(2));
     assert_eq!(st.header_walk.witness_lead.target, target);
     assert_eq!(st.header_walk.witness_lead.locator, locator_hash);
 
     st.hash_height.remove(&locator_hash);
     st.header_walk.witness_lead = WitnessLead::default();
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(
         st.header_walk.witness_lead.owed.is_none(),
         "height_to_hash alone is not a height the reply can read"
@@ -7914,7 +7914,7 @@ fn a_restart_above_the_cap_asks_for_the_header_inside_the_lead() {
 
     st.header_walk.tip.height = locator_height;
     st.header_walk.tip.hash = Some(locator_hash);
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert_eq!(st.header_walk.witness_lead.locator, locator_hash);
     assert_eq!(st.header_walk.witness_lead.owed, Some(2));
 
@@ -7923,7 +7923,7 @@ fn a_restart_above_the_cap_asks_for_the_header_inside_the_lead() {
     st.header_walk.checkpoints[0].height = above;
     st.header_walk.checkpoints[0].height_wide = u64::from(above);
     st.header_walk.tip.height = above - full;
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(
         st.header_walk.witness_lead.owed.is_none(),
         "a locator above the cap is not a window"
@@ -7934,7 +7934,7 @@ fn a_restart_above_the_cap_asks_for_the_header_inside_the_lead() {
 fn a_missed_witness_ask_keeps_the_reserved_walker() {
     let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-expire");
     let tip = st.header_walk.tip_hash();
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     let _ = rx2.try_recv();
     assert_eq!(st.header_walk.witness_lead.open, Some(2));
@@ -7944,22 +7944,22 @@ fn a_missed_witness_ask_keeps_the_reserved_walker() {
     assert!(st.header_walk.witness_lead.tried.contains(&2));
     assert_eq!(st.header_walk.reserved, Some(0));
     assert_eq!(st.header_walk.tip_hash(), tip);
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
 }
 
 #[test]
 fn a_disconnected_witness_peer_is_not_asked_again_this_lead() {
     let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-forget");
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     forget_walk_peer(&mut st, 2);
     assert!(st.header_walk.witness_lead.owed.is_none());
     assert!(st.header_walk.witness_lead.tried.contains(&2));
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
 
     st.header_walk.witness_lead = WitnessLead::default();
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     let _ = rx2.try_recv();
     assert_eq!(st.header_walk.witness_lead.open, Some(2));
@@ -7973,7 +7973,7 @@ fn a_disconnected_witness_peer_is_not_asked_again_this_lead() {
 fn a_refused_witness_send_is_not_retried_this_lead() {
     let (_dir, hub, mut st, rx2, _second, _locator) = two_batches("unproven-witness-refused");
     let tip = st.header_walk.tip_hash();
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     drop(rx2);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     assert!(st.header_walk.witness_lead.open.is_none());
@@ -7981,7 +7981,7 @@ fn a_refused_witness_send_is_not_retried_this_lead() {
     assert!(st.header_walk.witness_lead.tried.contains(&2));
     assert_eq!(st.header_walk.reserved, Some(0));
     assert_eq!(st.header_walk.tip_hash(), tip);
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
 }
 
@@ -7996,9 +7996,9 @@ fn a_spent_byte_lead_is_published_before_the_height_cap() {
     hub.mine(3, op_true, vec![]).unwrap();
     st.header_walk.tip.height = 10;
     let board = StatusBoard::new();
-    publish_status_snap(&st, &hub, &board, Some(1));
+    publish_status_snap(&st, &hub, &board, false);
     assert!(board.snap.lock().unwrap().confirm_hold.is_none());
-    publish_status_snap(&st, &hub, &board, Some(0));
+    publish_status_snap(&st, &hub, &board, true);
     let hold = board
         .snap
         .lock()
@@ -8010,7 +8010,7 @@ fn a_spent_byte_lead_is_published_before_the_height_cap() {
     assert!(hold.cap > 3);
     assert!(matches!(hold.why, UnprovenHoldWhy::Work(_)));
     st.header_walk.clock_refused = true;
-    publish_status_snap(&st, &hub, &board, Some(0));
+    publish_status_snap(&st, &hub, &board, true);
     let clock = board.snap.lock().unwrap().confirm_hold.expect("clock");
     assert_eq!(clock.why, UnprovenHoldWhy::Clock);
 }
@@ -8020,7 +8020,7 @@ fn a_witness_reply_from_another_checkpoint_does_not_move_the_lead() {
     let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-other");
     let tip = st.header_walk.tip_hash();
     let gen = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(send_getheaders(&mut st, &hub).unwrap());
     let _ = rx2.try_recv();
     let earlier = headers_after(gen, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 8);
@@ -8028,7 +8028,7 @@ fn a_witness_reply_from_another_checkpoint_does_not_move_the_lead() {
     assert!(st.header_walk.witness_height.is_none());
     assert_eq!(st.header_walk.tip_hash(), tip);
     assert!(st.header_walk.witness_lead.tried.contains(&2));
-    queue_witness_extension(&mut st, three_quarters(), None);
+    queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
 }
 

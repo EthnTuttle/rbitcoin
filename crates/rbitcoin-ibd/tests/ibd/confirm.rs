@@ -3045,6 +3045,34 @@ fn a_lower_match_installs_the_new_byte_remainder() {
     assert_eq!(feed.inner.lock().unwrap().lead_bytes_left, Some(1_000));
 }
 
+/// Lookup stops before the remainder reaches zero when the next body is larger.
+#[test]
+fn a_body_larger_than_the_remainder_holds_the_byte_lead() {
+    use rbitcoin_ibd::ibd::confirm::take_unproven_lead;
+    let feed = ConfirmFeed::new();
+    feed.set_unproven_bounds(Some(80_000), 0, Some(1_000));
+    assert!(!feed.byte_lead_holds());
+    assert_eq!(
+        take_unproven_lead(&feed, Some(&[2_000]), vec![1]),
+        Vec::<u32>::new()
+    );
+    assert_eq!(feed.unproven_bytes_left(), Some(1_000));
+    assert!(feed.byte_lead_holds());
+    assert_eq!(
+        take_unproven_lead(&feed, None, vec![1]),
+        Vec::<u32>::new(),
+        "a missing size does not clear the short lead"
+    );
+    assert!(feed.byte_lead_holds());
+    feed.set_unproven_bounds(Some(80_000), 0, Some(100));
+    assert_eq!(take_unproven_lead(&feed, Some(&[100]), vec![1]), vec![1]);
+    assert_eq!(feed.unproven_bytes_left(), Some(0));
+    assert!(
+        feed.byte_lead_holds(),
+        "a remainder of zero still holds the lead"
+    );
+}
+
 /// Offer installs the same height cap, match, and byte allowance on later
 /// turns. That repeat leaves a remainder lookup already set.
 #[test]

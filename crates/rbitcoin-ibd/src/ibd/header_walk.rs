@@ -4657,14 +4657,14 @@ pub fn unproven_confirm_limit(st: &IbdWorkState) -> Option<u32> {
 }
 
 /// Queue one checkpoint replay when confirm is 75% through the current lead,
-/// or when the byte lead is already spent.
+/// or when the next body does not fit in the byte lead.
 ///
-/// `tip` is the confirmed height. `bytes_left` is the remainder already
-/// installed on the confirm feed. The reply is not a walk batch. A match
-/// moves the witness to the checkpoint the reply passes through, and the next
-/// cap is that height plus another [`UNPROVEN_LEAD_BLOCKS`].
+/// `tip` is the confirmed height. `byte_blocked` is
+/// [`super::confirm::ConfirmFeed::byte_lead_holds`]. The reply is not a walk
+/// batch. A match moves the witness to the checkpoint the reply passes
+/// through, and the next cap is that height plus another [`UNPROVEN_LEAD_BLOCKS`].
 #[doc(hidden)]
-pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32, bytes_left: Option<u64>) {
+pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32, byte_blocked: bool) {
     let Some(matched) = unproven_matched(st) else {
         st.header_walk.witness_lead = WitnessLead::default();
         return;
@@ -4682,7 +4682,7 @@ pub fn queue_witness_extension(st: &mut IbdWorkState, tip: u32, bytes_left: Opti
     }
     let height_due =
         tip.saturating_sub(matched).saturating_mul(4) >= UNPROVEN_LEAD_BLOCKS.saturating_mul(3);
-    let bytes_due = bytes_left == Some(0) && tip > matched;
+    let bytes_due = byte_blocked && tip > matched;
     if !height_due && !bytes_due {
         return;
     }

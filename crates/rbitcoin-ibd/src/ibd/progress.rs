@@ -447,8 +447,8 @@ pub struct ConfirmHoldView {
     pub headers: u32,
     pub work: [u8; 32],
     pub minimum_work: [u8; 32],
-    /// Installed Class A remainder above the match. `Some(0)` is the byte cap.
-    pub bytes_left: Option<u64>,
+    /// The next body does not fit in the byte lead. The remainder may be above zero.
+    pub byte_blocked: bool,
     /// `refuse_walk_clock` left the walk unproved.
     pub clock_refused: bool,
 }
@@ -462,7 +462,7 @@ pub fn confirm_hold(view: &ConfirmHoldView) -> Option<UnprovenHold> {
         return None;
     }
     let at_height = view.tip >= cap;
-    let at_bytes = view.bytes_left == Some(0) && view.tip > view.matched;
+    let at_bytes = view.byte_blocked && view.tip > view.matched;
     if !at_height && !at_bytes {
         return None;
     }
