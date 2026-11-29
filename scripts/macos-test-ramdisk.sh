@@ -10,12 +10,14 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-# 512-byte sectors. 3 GiB is enough for the suite and less than the
-# runner's RAM.
+# 512-byte sectors. 3 GiB fits the standard macos-26 runner (7 GiB RAM).
+# APFS keeps a set_len past 4 GiB sparse. HFS+ would allocate that hole
+# and fill this disk.
 sectors="${RBTC_TEST_RAMDISK_SECTORS:-6291456}"
 dev="$(hdiutil attach -nomount "ram://${sectors}" | awk 'NF { print $1; exit }')"
 test -n "$dev"
-diskutil erasevolume HFS+ rbtc-test "$dev" >/dev/null
-mount="$(diskutil info "$dev" | awk -F': +' '/Mount Point/ { print $2; exit }')"
+diskutil erasevolume APFS rbtc-test "$dev" >/dev/null
+# APFS mounts the synthesized volume, not the ram device itself.
+mount="$(diskutil info rbtc-test | awk -F': +' '/Mount Point/ { print $2; exit }')"
 test -n "$mount"
 printf '%s\n' "$mount"

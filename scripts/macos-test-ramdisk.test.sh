@@ -43,6 +43,8 @@ assert_ok "darwin prints the ram disk mount" test "$got" = "/Volumes/rbtc-test"
 plain="$(PATH="$WORK/bin-linux:$PATH" bash "$RUN")"
 assert_ok "a non-darwin host prints nothing" test -z "$plain"
 
+assert_ok "ram disk is APFS so a sparse set_len stays a hole" \
+  grep -q 'erasevolume APFS' "$RUN"
 assert_ok "macos-test job sets TMPDIR from the ram disk" \
   bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q macos-test-ramdisk.sh' _ "$ROOT/.github/workflows/ci.yml"
 

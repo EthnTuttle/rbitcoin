@@ -27,6 +27,17 @@ assert_fail "an empty log fails: the probe did not run" \
 assert_fail "a missing log fails" \
   python3 "$PY" "$FIX/missing.log"
 
+# `<Type>::method` is the same frame as `Type::method`. llvm-cov prints
+# the first form for a generic, and the rule names the second.
+ANGLED="$(mktemp "${TMPDIR:-/tmp}/rbtc-probe-angled.XXXXXX")"
+trap 'rm -f -- "$ANGLED"' EXIT
+cat >"$ANGLED" <<'EOF'
+PROBE MULTI_SECTOR scripthash.ovf/ingest <rbitcoin_store::scripthash::ShDirty>::mark_and_run#aabb end=100 off=0 len=8
+    <rbitcoin_store::scripthash::ScriptHashTable>::commit_staged_batch
+EOF
+assert_ok "a generic frame matches the rule written without angle brackets" \
+  python3 "$PY" "$ANGLED"
+
 # The probe skips the stack for the classes the classifier passes as safe.
 assert_ok "the probe's SAFE_CLASSES match the classifier's SAFE set" \
   python3 - "$PY" "$ROOT/crates/rbitcoin-store/src/write_probe.rs" <<'PYEOF'
