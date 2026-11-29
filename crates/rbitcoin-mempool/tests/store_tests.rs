@@ -674,6 +674,40 @@ fn a_corrupt_record_count_opens_an_empty_pool() {
     }
 }
 
+/// A `meta` whose slot capacity is past [`MAX_SLOT_CAP`] is moved aside, and
+/// the pool opens empty. With `slots` missing, open once built a table of
+/// that size.
+#[test]
+fn an_oversized_meta_slot_cap_opens_an_empty_pool() {
+    let tx = tiny_tx();
+    let tid = tx.compute_txid();
+    let dir = tmp_dir();
+    {
+        let mut mp = Mempool::open_or_create(&dir).unwrap();
+        mp.append_live_tx(&tx, &tid, &tx.compute_wtxid(), 1, 400, 0, 1, &[])
+            .unwrap();
+        mp.flush().unwrap();
+    }
+    let mut meta = fs::read(dir.join("meta")).unwrap();
+    meta[16..20].copy_from_slice(&(MAX_SLOT_CAP + 1).to_le_bytes());
+    fs::write(dir.join("meta"), meta).unwrap();
+    fs::remove_file(dir.join("slots")).unwrap();
+    let mp = rbitcoin_mempool::ActiveMempool::open_with_limit_persist(
+        &dir,
+        rbitcoin_mempool::DEFAULT_MAX_MEMPOOL_WEIGHT,
+        true,
+    )
+    .expect("an oversized slot_cap is moved aside");
+    assert_eq!(mp.live_count(), 0);
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|ent| ent.ok())
+            .any(|ent| ent.file_name().to_string_lossy().starts_with("torn-")),
+        "the sidecar is moved aside"
+    );
+}
+
 /// Apply `edit` to the one LIVE record under a closed pool at `dir` and
 /// rewrite its slot and the body length to match.
 fn rewrite_one_record(dir: &Path, edit: impl FnOnce(&mut Vec<u8>)) {
