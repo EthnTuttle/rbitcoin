@@ -15,10 +15,12 @@ Linux aarch64 binaries ship with 0.9 ([`setup.md`](setup.md)).
 ## What you are running
 
 The default store is a full archive. Plan a 1 TB-class disk. One reference
-mainnet store, counted on 2026-08-13 at height 962,298, was about **200 GiB**
-hot and about **730 GiB** with the cold files
-([`SCHEMA.md`](../../SCHEMA.md) census). That count is not a quota. The tip
-has moved.
+mainnet store, counted on 2026-11-29 at height 978,065, was **762 GiB**
+with the cold files. The 2026-08-13 count at height 962,298 was about
+**200 GiB** hot and about **730 GiB** with the cold files
+([`SCHEMA.md`](../../SCHEMA.md) census). Spend deltas, which keep each spend
+until a background fold, are why the later total is higher. That count is
+not a quota. The tip has moved.
 
 The default mainnet milestone is block **966143**, anchored to
 `00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3`
@@ -73,13 +75,13 @@ flight, then runs one more. One stop in tip follow took 0.33 s. The
 service manager should allow, see [`setup.md`](setup.md#stop-timeout).
 
 One run of 0.9.99 on a ThinkPad X1 Carbon Gen 13 (Intel Core Ultra 7 258V,
-32 GiB RAM, Crucial T500 2 TB) started at 2026-11-09T17:52Z with the default
+32 GiB RAM, Crucial T500 2 TB) started at 2026-11-29T04:31Z with the default
 milestone 966143 and the scripthash index on. Block catch-up reached height
-975252 at 2026-11-10T03:43Z (9 h 51 min). The node left IBD at
-2026-11-10T04:03Z after the scripthash seal (`sh_tip_ready`), 10 h 12 min
+978065 at 2026-11-29T12:15Z (7 h 44 min). The node left IBD at
+2026-11-29T12:42Z after the scripthash seal (`sh_tip_ready`), 8 h 11 min
 from process start. On the `ibd: progress` line the body-queue heap peaked
-at 1023 MiB (`RAM=` in `progress.rs` is queue heap, not process RSS). At
-scripthash collect start, `MemAvailable` was 20.1 GiB (`free_gib_label`).
+at 1029 MiB (`RAM=` in `progress.rs` is queue heap, not process RSS). At
+scripthash collect start, `MemAvailable` was 19.8 GiB (`free_gib_label`).
 That is one measured run, not a warranty. A 16 GiB machine or a slow disk
 wants the knobs in [`field-notes.md`](field-notes.md). A tight uplink wants
 `--max-outbound 8`, also in that file. The default outbound count is 16,
