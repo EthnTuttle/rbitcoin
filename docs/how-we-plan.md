@@ -33,6 +33,7 @@ for each plan step:
   1. Red      new test; targeted run; see red. No production edit yet.
   2. Green    smallest production change; targeted run; see green.
   3. Suite    cargo test --workspace; confirm green.
+               (operator VM: skip; see rearden-vm-HOST.md)
   4. Refactor fold one-offs; production and tests; still green.
   5. Gates    local CI except coverage (commands in ship-pr).
   6. Commit   then the next step.
@@ -45,7 +46,10 @@ after the last step (optional):
 Edits inside Red and Green stay targeted: `cargo test -p <crate> …` and
 `cargo test -p <crate> --test suite <filter>`. Do not `cargo check --tests` after every
 edit. The workspace suite is step 3 (and again in step 5 if Refactor
-changed code).
+changed code). `rearden-grok[bot]` on the operator VM does not run it.
+That host cannot take a full suite regularly. Targeted `-p` tests are the
+local proof, and GitHub Actions runs the workspace suite
+([`rearden-vm-HOST.md`](../rearden-vm-HOST.md)). Other identities run step 3.
 
 ### Agent RAM
 
@@ -285,7 +289,7 @@ Release / multi-day work = ordered stories. One agent turn ≈ one step
 | Prefer for Red | When |
 |----------------|------|
 | Extend an existing default [catalog](../TESTING.md#scenario-catalog) journey | Operator/peer-visible RPC, Electrum, Esplora, BIP324 P2P. This is the default |
-| Narrow unit ([`TESTING.md`](../TESTING.md)) | The return is the consensus or schema result, and a session cannot reach it without an absurd chain |
+| Narrow unit ([`TESTING.md`](../TESTING.md)) | The neighborhood of a shipped function a journey already reaches, or a consensus or schema result a session cannot reach without an absurd chain |
 | Slim scenario / integration | Stage boundaries, IBD/confirm wiring, store publish order |
 | One pin per contract | Not unit + twin integration for the same lines |
 
@@ -298,7 +302,7 @@ until it passes — do not use that CI job as the inner loop
 | Plan-time rules | |
 |-----------------|--|
 | Each step declares Red tests **before** Green work | |
-| The journey is the default. A new unit must be the narrow [`TESTING.md`](../TESTING.md) exception | |
+| The journey is the default. A new unit is the neighborhood in [`TESTING.md`](../TESTING.md), or the case a session cannot reach without an absurd chain. One pin per outcome | |
 | No step that “adds coverage later” | |
 | Prefer synthetic `/tmp` fixtures; no agent-VM mainnet open | |
 | Hot-path Contract includes the cost model | [`CONTRIBUTING.md`](../CONTRIBUTING.md) principle 9 |
@@ -322,7 +326,8 @@ even if the slices are “vertical.”
   (return value, store after reopen, peer / RPC / log line). It fails with
   the same class of error the bug would produce, not a compile error.
 - Prefer extending a default [catalog](../TESTING.md#scenario-catalog)
-  journey. A new unit is the narrow [`TESTING.md`](../TESTING.md) exception.
+  journey. A new unit is the neighborhood in [`TESTING.md`](../TESTING.md),
+  or the case a session cannot reach without an absurd chain.
   One pin per client-visible result.
 - Watch it fail once. A test that never failed proves nothing.
 
@@ -358,8 +363,9 @@ Test moves ([`TESTING.md`](../TESTING.md) owns the budget):
 
 - Lift guts asserts up to the journey once the journey hits the same shipped
   path, then delete the twin unit.
-- If the journey cannot hit the line, delete the production branch in this
-  refactor and delete the test that only painted it.
+- If no peer, client, or operator can cause the line, delete the
+  production branch in this refactor and delete the test that only painted
+  it. A unit stays when it owns a neighborhood the journey already reaches.
   [`TESTING.md`](../TESTING.md) owns that fold and the coverage floor.
 - A CRAP failure on a function this step made more branched is a simplify,
   not a new test and not a new allowlist row.
@@ -378,7 +384,7 @@ Test moves ([`TESTING.md`](../TESTING.md) owns the budget):
 | After Green | Refactor move |
 |-------------|---------------|
 | A unit drove a private helper; the journey now covers that path | Move the assert to the journey, delete the unit, inline or `pub(crate)` the helper |
-| The journey cannot execute the line | Delete that production branch and the test that only painted it ([`TESTING.md`](../TESTING.md)) |
+| No session can cause the line | Delete that production branch and the test that only painted it ([`TESTING.md`](../TESTING.md)) |
 | Green added a second branch beside the old one | Collapse to one path and delete the old; the same test still passes |
 | Green needed a test-only hook on production | Assert the session/table stat or file state instead; delete the hook |
 | A new scenario re-mines a pad the journey already has | Reuse that journey’s pad; one open per binary |
