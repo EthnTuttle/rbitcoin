@@ -471,7 +471,7 @@ let (tip, tip_time) = pad_empty_from(&query, &params, tip, tip_time, 2, maturity
 
 Prefer **one high-level scenario** per behavior cluster. Delete lower-level tests when a newer scenario covers the same production paths.
 
-A cell that names a crate-local test describes the witness that exists today. It is not an instruction to keep that witness. On the next change to that behavior, move any unique assert onto the surface journey and delete the lower test once `./scripts/coverage.sh` still passes. If no peer, client, or operator can cause those lines, delete the production branch and the test in that change. A unit stays when it owns a neighborhood the journey already reaches.
+A cell that names a crate-local test describes the witness that exists today. It is not an instruction to keep that witness. On the next change to that behavior, move a unique outcome the journey does not already pin onto the surface journey, and delete the lower test once `./scripts/coverage.sh` still passes. Leave the unit's pin when it owns a neighborhood the journey already reaches. Do not copy that neighbor onto the journey. If no peer, client, or operator can cause those lines, delete the production branch and the test in that change.
 
 | ID | Layer | Description |
 |----|-------|-------------|

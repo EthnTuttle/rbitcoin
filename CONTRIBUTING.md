@@ -379,8 +379,8 @@ The comment to post:
 - [ ] Behavior covered by a true journey, or by a unit that owns a
       neighborhood that journey already reaches, or by consensus or schema
       math a session cannot reach without an absurd chain. A behavior no
-      session can trigger is deleted. No caller-of-tests, no twin for the
-      same reject. Core functional is not the PR pin
+      peer, client, or operator can trigger is deleted. No caller-of-tests,
+      no twin for the same reject. Core functional is not the PR pin
       ([`TESTING.md`](./TESTING.md#true-journeys)).
 - [ ] Core-facing RPC / P2P / Electrum / Esplora: [`COMPAT.md`](./COMPAT.md)
 - [ ] No new silent dead branches

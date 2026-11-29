@@ -205,7 +205,9 @@ bodies.
 
 ## LND
 
-Two chain sources exist in current LND. One can use this node. One cannot.
+Two chain sources exist in current LND. RPC polling can use this node.
+Neutrino can use a private `--net-permission-bind v1@` bind and cannot use
+the public listener.
 
 ### `bitcoind` with RPC polling
 
