@@ -3465,9 +3465,6 @@ pub fn maybe_expire_pending_cmpct(
         // The ask goes too: left in flight, it times the peer out.
         if hub.is_connected(&hash) {
             follow.requested_blocks.remove(&hash);
-            if let (Some(s), Some(h)) = (session, hub.header_height(&hash)) {
-                s.clear_block_inflight(h);
-            }
             continue;
         }
         queue_block_getdata(
@@ -3528,6 +3525,8 @@ pub struct PendingCmpct {
     pub partial: crate::compact::CmpctPartial,
     pub fill: Option<crate::compact::CmpctFillSets>,
     pub since: std::time::Instant,
+    /// Listed in `getpeerinfo.inflight` until `take_pending_cmpct`.
+    pub height: u32,
 }
 
 fn shortid_avail(
@@ -7473,13 +7472,28 @@ async fn finish_block_accept(
     }
 }
 
+/// Ends the `getblocktxn` request: the partial and its
+/// `getpeerinfo.inflight` height go together (Core `RemoveBlockRequest`).
+/// A fallback full-block `getdata` is not listed, as no full-block ask is.
+fn take_pending_cmpct(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> Option<PendingCmpct> {
+    let pc = follow.pending_cmpct.remove(&hash)?;
+    if let Some(s) = session {
+        s.clear_block_inflight(pc.height);
+    }
+    Some(pc)
+}
+
 #[doc(hidden)]
 pub fn drop_pending_cmpct(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) {
-    follow.pending_cmpct.remove(&hash);
+    take_pending_cmpct(follow, session, hash);
     if let Some(s) = session {
         s.release_cmpct_taken(hash);
     }
@@ -7501,9 +7515,6 @@ pub fn drop_connected_pending_cmpct(
         .copied()
         .collect();
     for hash in done {
-        if let (Some(s), Some(h)) = (session, hub.header_height(&hash)) {
-            s.clear_block_inflight(h);
-        }
         drop_pending_cmpct(follow, session, hash);
     }
 }
@@ -7894,6 +7905,13 @@ pub fn on_cmpct_need_txn(
         return Ok(());
     }
     let missing = partial.missing().to_vec();
+    let height = hub
+        .query
+        .height_of_hash(&hsi.header.prev_blockhash.to_byte_array())
+        .ok()
+        .flatten()
+        .map(|ht| ht.0.saturating_add(1))
+        .unwrap_or_else(|| hub.tip_height().unwrap_or(0).saturating_add(1));
     follow.pending_cmpct.insert(
         hash,
         PendingCmpct {
@@ -7901,17 +7919,11 @@ pub fn on_cmpct_need_txn(
             partial,
             fill: fill.map(|b| *b),
             since: std::time::Instant::now(),
+            height,
         },
     );
     if let Some(s) = session {
-        let h = hub
-            .query
-            .height_of_hash(&hsi.header.prev_blockhash.to_byte_array())
-            .ok()
-            .flatten()
-            .map(|ht| ht.0.saturating_add(1))
-            .unwrap_or_else(|| hub.tip_height().unwrap_or(0).saturating_add(1));
-        s.note_block_inflight(h);
+        s.note_block_inflight(height);
         s.note_blocks_requested(&[hash]);
     }
     out_tx.send(NetworkMessage::GetBlockTxn(GetBlockTxn {
@@ -7943,7 +7955,7 @@ pub async fn on_blocktxn(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    let Some(mut pc) = follow.pending_cmpct.remove(&hash) else {
+    let Some(mut pc) = take_pending_cmpct(follow, session, hash) else {
         follow.ban_score = follow.ban_score.saturating_add(5);
         return Ok(());
     };
@@ -7971,13 +7983,8 @@ pub async fn on_blocktxn_got_block(
     match accept_received_from_peer(hub, block.clone(), session).await {
         Ok(AcceptOutcome::Accepted { .. }) => {
             follow.requested_blocks.remove(&hash);
-            if let Some(s) = session {
-                if let Some(h) = hub.tip_height() {
-                    s.clear_block_inflight(h);
-                }
-                if let Some(ph) = s.peer_hub() {
-                    ph.clear_cmpct_fill(hash);
-                }
+            if let Some(ph) = session.and_then(|s| s.peer_hub()) {
+                ph.clear_cmpct_fill(hash);
             }
             drain_pending(
                 hub,
