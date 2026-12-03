@@ -10483,6 +10483,7 @@ mod chain;
 mod decode;
 mod logging;
 mod mempool;
+mod reorg_pin;
 mod submit_spent_race;
 
 /// A tx the active chain holds is `txn-already-known`, as a package member
