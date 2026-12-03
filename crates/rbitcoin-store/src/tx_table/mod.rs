@@ -820,9 +820,10 @@ pub(crate) fn refuse_below_committed(count: u64, committed: u64) -> Result<(), S
 fn open_or_create_create_loc_above(
     dir: &Path,
     floor: u64,
+    keep_through: Option<u64>,
 ) -> Result<crate::create_loc::CreateLoc, StoreError> {
     if dir.join("create.loc").exists() {
-        crate::create_loc::CreateLoc::open_above(dir, floor)
+        crate::create_loc::CreateLoc::open_above(dir, floor, keep_through)
     } else if class_a_body_occupied(dir, "txout") {
         Err(StoreError::Corrupt("invariant: create.loc missing"))
     } else {
@@ -833,9 +834,10 @@ fn open_or_create_create_loc_above(
 fn open_or_create_seqsigwit_loc_above(
     seqsigwit_dir: &Path,
     floor: u64,
+    keep_through: Option<u64>,
 ) -> Result<crate::delta_loc::DeltaLoc, StoreError> {
     if seqsigwit_dir.join("seqsigwit.loc").exists() {
-        crate::delta_loc::DeltaLoc::open_above(seqsigwit_dir, "seqsigwit", floor)
+        crate::delta_loc::DeltaLoc::open_above(seqsigwit_dir, "seqsigwit", floor, keep_through)
     } else if class_a_body_occupied(seqsigwit_dir, "seqsigwit") {
         Err(StoreError::Corrupt("invariant: seqsigwit.loc missing"))
     } else {
@@ -1663,10 +1665,15 @@ impl TxTable {
         let synced_named = read_class_a_synced(dir)?;
         let named = store.map(|s| s.committed.max(synced_named));
         let at_least = named.unwrap_or(0);
-        let create_loc = open_or_create_create_loc_above(dir, at_least)?;
-        // A pruned witness locator is cut on purpose: no floor.
+        // Open keeps and serves no row past `named`: an append no sync
+        // covered can leave its length on the device without its rows
+        // (#2251). A dropped row is read only to decide a refusal.
+        let create_loc = open_or_create_create_loc_above(dir, at_least, named)?;
+        // A pruned witness locator is cut on purpose: no floor. Its rows past
+        // `named` are still unsynced.
         let witness_floor = if prune_seqsigwit_mode { 0 } else { at_least };
-        let seqsigwit_loc = open_or_create_seqsigwit_loc_above(seqsigwit_dir, witness_floor)?;
+        let seqsigwit_loc =
+            open_or_create_seqsigwit_loc_above(seqsigwit_dir, witness_floor, named)?;
         let loc_count = create_loc.count();
         // The sidecar is prune mode for reads and later appends. The witness
         // stem still seals the tip until its locator no longer covers creates.
@@ -1723,7 +1730,7 @@ impl TxTable {
         let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
-            crate::input::Input::open(seqsigwit_dir)?
+            crate::input::Input::open_through(seqsigwit_dir, named)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
         {
@@ -1861,6 +1868,7 @@ impl TxTable {
             synced_named: std::sync::atomic::AtomicU64::new(synced_named),
             settled: std::sync::atomic::AtomicU64::new(n_bodies),
         };
+        t.sync_open_lengths()?;
         match input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count()) {
             InputOpenTail::Backfill { from } => {
                 // Legacy inline prevouts (and a missing file, which starts at
@@ -4255,9 +4263,9 @@ impl TxTable {
         Ok(())
     }
 
-    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
-        use std::sync::atomic::Ordering;
-        let files: [&crate::file::TableFile; 16] = [
+    /// Every Class A stem file.
+    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
+        [
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4274,10 +4282,26 @@ impl TxTable {
             &self.input.loc,
             &self.input.off,
             &self.input.body,
-        ];
+        ]
+    }
+
+    /// Store and sync the lengths open left pending on the stems: the cuts
+    /// to the floor, the `txstat` fit, and a length clamped to a file shorter
+    /// than its header. The first append then writes past every durable end.
+    /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
+    /// so an open that writes no length syncs nothing.
+    fn sync_open_lengths(&self) -> Result<(), StoreError> {
+        for file in self.class_a_files() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
-        crate::file::TableFile::sync_data_all_with(&files, &[])?;
+        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
