@@ -13,7 +13,9 @@ use bitcoin::{BlockHash, Txid, Wtxid};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -2262,6 +2264,9 @@ pub struct PeerHub {
     last_inv_headers_sync: Mutex<InvHeadersSyncState>,
     /// Trusted inbound — do not disconnect a stalling headers-sync peer.
     pub noban: AtomicBool,
+    /// Test handshake window. Zero keeps the peer-DoS defaults.
+    handshake_max_msgs: AtomicU32,
+    handshake_max_bytes: AtomicU64,
     /// Accept txs even when the node is blocks-only.
     pub relay_perm: AtomicBool,
     /// No outbound `feefilter` (relay all).
@@ -2549,6 +2554,8 @@ impl PeerHub {
             headers_sync_peers: AtomicU64::new(0),
             last_inv_headers_sync: Mutex::new(InvHeadersSyncState::default()),
             noban: AtomicBool::new(false),
+            handshake_max_msgs: AtomicU32::new(0),
+            handshake_max_bytes: AtomicU64::new(0),
             relay_perm: AtomicBool::new(false),
             forcerelay_perm: AtomicBool::new(false),
             cmpct_fills: Mutex::new(HashMap::new()),
@@ -3345,6 +3352,21 @@ impl PeerHub {
 
     pub fn set_noban(&self, v: bool) {
         self.noban.store(v, Ordering::Relaxed);
+    }
+
+    /// Tighten the VERSION/VERACK rate window for handshakes on this hub.
+    /// Zero on either side keeps that production default.
+    #[doc(hidden)]
+    pub fn set_handshake_limits(&self, max_msgs: u32, max_bytes: u64) {
+        self.handshake_max_msgs.store(max_msgs, Ordering::Relaxed);
+        self.handshake_max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn handshake_limits(&self) -> (u32, u64) {
+        (
+            self.handshake_max_msgs.load(Ordering::Relaxed),
+            self.handshake_max_bytes.load(Ordering::Relaxed),
+        )
     }
 
     /// Bypass low-work header anti-DoS.

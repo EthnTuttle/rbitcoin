@@ -7573,10 +7573,17 @@ async fn write_v2_large_flood(
     let _ = raw_w.flush().await;
 }
 
+/// Coverage on this toolchain cannot push the production 4k-message and
+/// 16 MiB handshake window through in one second. The disconnect rules are
+/// the same at a smaller cap.
+const HANDSHAKE_TEST_MAX_MSGS: u32 = 32;
+const HANDSHAKE_TEST_MAX_BYTES: u64 = 30_000;
+const HANDSHAKE_TEST_FLOOD_MSGS: usize = HANDSHAKE_TEST_MAX_MSGS as usize + 4;
+const HANDSHAKE_TEST_BIG: usize = 20_000;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
     use bip324::PacketType;
-    use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
     use rbitcoin_net::v2::{encode_v2_contents, open_v2, read_v2_frame};
     use tokio::io::AsyncWriteExt;
 
@@ -7585,6 +7592,7 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         .expect("bind");
     let bind_addr = listener.local_addr().expect("addr");
     let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_handshake_limits(HANDSHAKE_TEST_MAX_MSGS, HANDSHAKE_TEST_MAX_BYTES);
     let ver = handshake_test_version(bind_addr, 71);
     let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
     let wtxid_bytes = encode_v2_contents(NetworkMessage::WtxidRelay).expect("encode wtxidrelay");
@@ -7684,7 +7692,7 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         .expect("client open_v2");
     let (mut cipher, mut raw_w) = w.into_inner();
     let mut flood = Vec::new();
-    for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+    for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
         append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
     }
     append_v2_packet(&mut flood, &mut cipher, &ver_bytes, PacketType::Genuine);
@@ -7736,9 +7744,9 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
     let writer = tokio::spawn(write_v2_large_flood(
         cipher,
         raw_w,
-        vec![0u8; 3_900_000],
+        vec![0u8; HANDSHAKE_TEST_BIG],
         PacketType::Decoy,
-        8,
+        4,
         Some(verack_bytes),
     ));
     let res = tokio::time::timeout(Duration::from_secs(5), server_task)
@@ -7761,7 +7769,6 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
 async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() {
     use bip324::PacketType;
     use bitcoin::p2p::message::CommandString;
-    use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
     use rbitcoin_net::v2::{encode_v2_contents, open_v2};
     use tokio::io::AsyncWriteExt;
 
@@ -7770,6 +7777,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         .expect("bind");
     let bind_addr = listener.local_addr().expect("addr");
     let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_handshake_limits(HANDSHAKE_TEST_MAX_MSGS, HANDSHAKE_TEST_MAX_BYTES);
     peers.set_mock_now(1_700_000_500);
     let ver = handshake_test_version(bind_addr, 72);
     let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
@@ -7796,7 +7804,6 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         NetError,
     > {
         use bip324::PacketType;
-        use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
         use rbitcoin_net::v2::open_v2;
         use tokio::io::AsyncWriteExt;
 
@@ -7821,7 +7828,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
             .expect("client open_v2");
         let (mut cipher, mut raw_w) = w.into_inner();
         let mut flood = Vec::new();
-        for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+        for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
             append_v2_packet(&mut flood, &mut cipher, ping_bytes, PacketType::Genuine);
         }
         append_v2_packet(&mut flood, &mut cipher, ver_bytes, PacketType::Genuine);
@@ -7904,7 +7911,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
     let (mut cipher, mut raw_w) = w.into_inner();
     let mut flood = Vec::new();
     append_v2_packet(&mut flood, &mut cipher, &ver_bytes, PacketType::Genuine);
-    for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+    for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
         append_v2_packet(&mut flood, &mut cipher, &wtxid_bytes, PacketType::Genuine);
     }
     append_v2_packet(&mut flood, &mut cipher, &verack_bytes, PacketType::Genuine);
@@ -7949,7 +7956,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
     raw_w.flush().await.expect("flush version");
     let big_unknown = encode_v2_contents(NetworkMessage::Unknown {
         command: CommandString::try_from_static("junk").expect("junk"),
-        payload: vec![0u8; 3_900_000],
+        payload: vec![0u8; HANDSHAKE_TEST_BIG],
     })
     .expect("encode junk");
     let writer = tokio::spawn(write_v2_large_flood(
@@ -7957,7 +7964,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         raw_w,
         big_unknown,
         PacketType::Genuine,
-        8,
+        4,
         Some(verack_bytes.clone()),
     ));
     let res = tokio::time::timeout(Duration::from_secs(5), server_task)
@@ -8011,7 +8018,6 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
     use bip324::PacketType;
-    use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
     use rbitcoin_net::v2::{encode_v2_contents, open_v2, read_v2_frame};
     use tokio::io::AsyncWriteExt;
 
@@ -8020,6 +8026,7 @@ async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
         .expect("bind");
     let bind_addr = listener.local_addr().expect("addr");
     let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_handshake_limits(HANDSHAKE_TEST_MAX_MSGS, HANDSHAKE_TEST_MAX_BYTES);
     let ver = handshake_test_version(bind_addr, 73);
     let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
     let ping_bytes = encode_v2_contents(NetworkMessage::Ping(2)).expect("encode ping");
@@ -8043,7 +8050,7 @@ async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
         let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
         let (mut cipher, mut raw_w) = w.into_inner();
         let mut flood = Vec::new();
-        for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+        for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
             append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
         }
         append_v2_packet(&mut flood, &mut cipher, &ver_b, PacketType::Genuine);
@@ -8102,7 +8109,7 @@ async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
             let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
             let (mut cipher, mut raw_w) = w.into_inner();
             let mut flood = Vec::new();
-            for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+            for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
                 if send_decoy {
                     append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
                 } else {

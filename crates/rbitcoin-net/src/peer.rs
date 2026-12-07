@@ -11,7 +11,10 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
-use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
+use crate::peer_dos::{
+    PeerRateLimiter, DEFAULT_MAX_BYTES_PER_SEC, DEFAULT_MAX_MSGS_PER_SEC, OVERSIZE_BAN_SCORE,
+    RATE_LIMIT_BAN_SCORE,
+};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
 use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
@@ -1629,7 +1632,7 @@ pub async fn run_feeler_inner(
     };
     write_v2_msg(&mut writer, NetworkMessage::Version(version)).await?;
     let policy = HandshakePolicy::plain();
-    let mut rate = HandshakeRate::default_limits();
+    let mut rate = handshake_rate(Some(peers));
     loop {
         let frame = read_handshake_frame(&mut reader, magic, &policy, &mut rate).await?;
         if command_str(&frame.command) != "version" {
@@ -1668,6 +1671,30 @@ pub fn fail_if_handshake_timed_out(policy: &HandshakePolicy<'_>) -> Result<(), N
     rbitcoin_log::debug!(P2p, "{}", line);
     let _ = peers.disconnect_id(s.id);
     Err(NetError::Timeout)
+}
+
+/// Limits for one handshake. A hub can tighten them for tests. Production
+/// hubs leave both at zero and use the peer-DoS defaults.
+fn handshake_rate(peers: Option<&crate::peers::PeerHub>) -> HandshakeRate {
+    let Some(peers) = peers else {
+        return HandshakeRate::default_limits();
+    };
+    let (msgs, bytes) = peers.handshake_limits();
+    if msgs == 0 && bytes == 0 {
+        return HandshakeRate::default_limits();
+    }
+    HandshakeRate::new(PeerRateLimiter::new(
+        if msgs == 0 {
+            DEFAULT_MAX_MSGS_PER_SEC
+        } else {
+            msgs
+        },
+        if bytes == 0 {
+            DEFAULT_MAX_BYTES_PER_SEC
+        } else {
+            bytes
+        },
+    ))
 }
 
 /// Per-peer message and byte rate state across the VERSION/VERACK handshake.
@@ -1817,7 +1844,7 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
             .await?;
     }
 
-    let mut rate = HandshakeRate::default_limits();
+    let mut rate = handshake_rate(policy.peers);
     let their_version = read_peer_version(reader, magic, &policy, &mut rate).await?;
 
     if inbound {
