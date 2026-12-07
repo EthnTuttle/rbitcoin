@@ -2264,6 +2264,13 @@ impl Store {
         )
     }
 
+    /// Disconnects since process start. A confirmed read samples this with
+    /// the tip; a disconnect-and-restore of the same block still changes it.
+    pub fn spend_reorg_generation(&self) -> u64 {
+        self.spend_reorg_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// `Some` even generation, or `None` while [`Self::hold_utxo_view`] is held.
     pub fn utxo_view_stamp(&self) -> Option<u64> {
         use crate::sync::atomic::Ordering;

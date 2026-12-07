@@ -3953,6 +3953,16 @@ pub struct PeerFollowState {
 }
 
 impl PeerFollowState {
+    /// `(marks, parent keys, kid links)` in the parked no-base index.
+    pub fn no_base_counts(&self) -> (usize, usize, usize) {
+        let kid_links = self.pending_no_base_kids.values().map(HashSet::len).sum();
+        (
+            self.pending_no_base.len(),
+            self.pending_no_base_kids.len(),
+            kid_links,
+        )
+    }
+
     /// Core `vBlocksInFlight`: a body asked by `getdata`, or a compact
     /// block waiting on `blocktxn`.
     pub fn has_blocks_in_flight(&self) -> bool {

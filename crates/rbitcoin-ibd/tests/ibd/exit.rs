@@ -489,7 +489,6 @@ fn dummy_peer(id: usize, peer_height: u32) -> rbitcoin_ibd::ibd::peer_io::PeerSl
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, id as u8 + 1)), 8333);
     let (requested, solicited_bytes, solicited_ms) = solicit_track();
     PeerSlot {
-        rpc_id: None,
         id,
         addr,
         net: rbitcoin_net::NetAddr::from_socket(addr),
