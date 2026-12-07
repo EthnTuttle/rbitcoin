@@ -1498,6 +1498,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
     st.height_to_hash.clear();
     st.inflight.clear();
     for _ in 0..2 {
+        rbitcoin_ibd::ibd::header_walk::note_lane(&mut st, 1);
         apply_peer_event(
             &mut st,
             &hub,
@@ -1520,6 +1521,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
     st.ordered_set.clear();
     st.height_to_hash.clear();
     st.inflight.clear();
+    rbitcoin_ibd::ibd::header_walk::note_lane(&mut st, 1);
     apply_peer_event(
         &mut st,
         &hub,
@@ -1534,7 +1536,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
     );
     assert!(
         st.headers_done,
-        "empty-EOF latches even when advertised height is far ahead"
+        "solicited empty-EOF from the sole live peer latches even when advertised height is far ahead"
     );
 
     use rbitcoin_ibd::ibd::MAX_PEER_POOL;

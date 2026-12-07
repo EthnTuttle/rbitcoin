@@ -863,8 +863,12 @@ pub fn on_heavy_decoded(
     id: usize,
     from: rbitcoin_net::NetAddr,
     sinks: &PeerEventSinks,
+    solicited_headers: bool,
     msg: bitcoin::p2p::message::RawNetworkMessage,
 ) {
+    if !solicited_headers && matches!(msg.payload(), NetworkMessage::Headers(h) if h.is_empty()) {
+        return;
+    }
     apply_decoded_message(id, from, sinks, msg);
 }
 
@@ -890,6 +894,13 @@ impl IbdReadCtx {
     pub fn dispatch_frame(&mut self, frame: FramedMessage) -> bool {
         if frame.is_ping() {
             return self.on_ping(&frame);
+        }
+        if frame.is_version() {
+            rbitcoin_log::debug!(Ibd, "redundant version message from peer[{}]", self.id);
+            return matches!(
+                self.charge_frame(frame.payload.len()),
+                RateCharge::Disconnect
+            );
         }
         if frame.is_block() {
             return self.on_block(frame);
@@ -985,7 +996,7 @@ impl IbdReadCtx {
         let sinks_err = self.sinks.clone();
         spawn_decode_then_with_err(
             frame,
-            move |msg| on_heavy_decoded(id, net, &sinks_ok, msg),
+            move |msg| on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
             move |err| on_heavy_err(id, &sinks_err, err),
         );
         false

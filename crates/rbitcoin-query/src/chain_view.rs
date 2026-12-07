@@ -2,7 +2,10 @@
 
 use super::*;
 #[cfg(debug_assertions)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+#[cfg(debug_assertions)]
+type HeightHitHook = Box<dyn FnOnce(&Query)>;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -10,6 +13,22 @@ thread_local! {
     static INDEX_IO_UNDER_LOCK: Cell<u64> = const { Cell::new(0) };
     static FORGET_HEIGHT_ON: Cell<u32> = const { Cell::new(0) };
     static HEIGHT_CALLS: Cell<u32> = const { Cell::new(0) };
+    static AFTER_HEIGHT_OF_HASH_HIT: RefCell<Option<HeightHitHook>> = const { RefCell::new(None) };
+}
+
+/// Run `f` once right before the next `height_of_hash` hit on this thread
+/// returns `Some(height)`.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_height_of_hash_hit(f: impl FnOnce(&Query) + 'static) {
+    AFTER_HEIGHT_OF_HASH_HIT.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(debug_assertions)]
+fn fire_after_height_of_hash_hit(query: &Query) {
+    if let Some(f) = AFTER_HEIGHT_OF_HASH_HIT.with(|slot| slot.borrow_mut().take()) {
+        f(query);
+    }
 }
 
 /// The `n`th `height_of_hash` on this thread returns `Ok(None)`. `n` is 1-based.
@@ -119,6 +138,34 @@ impl ChainView {
     }
 }
 
+/// Published tip paired with disconnect and UTXO-publish generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtxoView {
+    pub chain: ChainView,
+    reorg_gen: u64,
+    utxo_stamp: u64,
+}
+
+/// Result of sampling a consistent confirmed UTXO view at the current tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtxoViewSample {
+    Empty,
+    Ready(UtxoView),
+    Busy,
+    AnnotationsPending,
+}
+
+impl UtxoView {
+    /// True while the tip, confirmed header, disconnect generation, and UTXO
+    /// publish stamp are all unchanged.
+    pub fn still_current(&self, query: &Query) -> Result<bool, QueryError> {
+        Ok(self.chain.still_live(query)?
+            && query.tip_height() == Some(self.chain.height)
+            && query.store.spend_reorg_generation() == self.reorg_gen
+            && query.store.utxo_view_stamp() == Some(self.utxo_stamp))
+    }
+}
+
 /// Which published prefix a confirmed-tx read pins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainViewKind {
@@ -127,6 +174,39 @@ pub enum ChainViewKind {
 }
 
 impl Query {
+    /// Capture the current tip and its UTXO consistency stamps without locking.
+    pub fn sample_utxo_view(&self) -> Result<UtxoViewSample, QueryError> {
+        let reorg_gen = self.store.spend_reorg_generation();
+        let Some(utxo_stamp) = self.store.utxo_view_stamp() else {
+            return Ok(UtxoViewSample::Busy);
+        };
+        let Some(height) = self.tip_height() else {
+            return Ok(UtxoViewSample::Empty);
+        };
+        let Some((header_fk, rec)) = self.header_at_height(height)? else {
+            return Ok(UtxoViewSample::Busy);
+        };
+        if self
+            .store
+            .spend_annotate_pending()
+            .is_some_and(|pending| pending <= height.0)
+        {
+            return Ok(UtxoViewSample::AnnotationsPending);
+        }
+        if self.tx_index_enabled() && !self.head_covers_fence() {
+            return Ok(UtxoViewSample::Busy);
+        }
+        Ok(UtxoViewSample::Ready(UtxoView {
+            chain: ChainView {
+                height,
+                hash: rec.hash,
+                header_fk,
+            },
+            reorg_gen,
+            utxo_stamp,
+        }))
+    }
+
     /// Capture the published tip as a [`ChainView`], or `None` if the chain is empty.
     pub fn pin_chain_view(&self) -> Result<Option<ChainView>, QueryError> {
         let Some(height) = self.tip_height() else {
@@ -190,9 +270,13 @@ impl Query {
         }
     }
 
-    /// Pin a **best-chain** header hash (tip or buried). `None` if it is not
+    /// Pin a **best-chain** header hash (tip or buried) and return its
+    /// [`ChainView`] and [`HeaderRecord`]. `None` if it is not
     /// `confirmed[height]` (unknown, archive-only orphan, or disconnected).
-    pub fn pin_chain_view_at(&self, hash: &[u8; 32]) -> Result<Option<ChainView>, QueryError> {
+    pub fn pin_active_header(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<(ChainView, HeaderRecord)>, QueryError> {
         let Some(height) = self.height_of_hash(hash)? else {
             return Ok(None);
         };
@@ -203,11 +287,20 @@ impl Query {
         if rec.hash != *hash {
             return Ok(None);
         }
-        Ok(Some(ChainView {
-            height,
-            hash: rec.hash,
-            header_fk,
-        }))
+        Ok(Some((
+            ChainView {
+                height,
+                hash: rec.hash,
+                header_fk,
+            },
+            rec,
+        )))
+    }
+
+    /// Pin a **best-chain** header hash (tip or buried). `None` if it is not
+    /// `confirmed[height]` (unknown, archive-only orphan, or disconnected).
+    pub fn pin_chain_view_at(&self, hash: &[u8; 32]) -> Result<Option<ChainView>, QueryError> {
+        Ok(self.pin_active_header(hash)?.map(|(view, _)| view))
     }
 
     /// Pin, run `f`, return the body if that pin is still published; else retry.
@@ -390,14 +483,19 @@ impl Query {
         let Some(tip) = self.tip_height() else {
             return Ok(None);
         };
-        if let Some(indexed) = self.indexed_height(hash, tip.0) {
-            return Ok(indexed);
+        let hit = if let Some(indexed) = self.indexed_height(hash, tip.0) {
+            indexed
+        } else if self.get_header_by_hash(hash)?.is_none() {
+            None
+        } else {
+            self.ensure_height_by_hash_index(tip)?;
+            self.read_height_index(|index| index.map.get(hash).copied().map(Height))
+        };
+        #[cfg(debug_assertions)]
+        if hit.is_some() {
+            fire_after_height_of_hash_hit(self);
         }
-        if self.get_header_by_hash(hash)?.is_none() {
-            return Ok(None);
-        }
-        self.ensure_height_by_hash_index(tip)?;
-        Ok(self.read_height_index(|index| index.map.get(hash).copied().map(Height)))
+        Ok(hit)
     }
 
     /// Active-chain height of a hash already loaded from the header archive.

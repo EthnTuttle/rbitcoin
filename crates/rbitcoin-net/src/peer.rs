@@ -11,13 +11,16 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
-use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
+use crate::peer_dos::{
+    PeerRateLimiter, DEFAULT_MAX_BYTES_PER_SEC, DEFAULT_MAX_MSGS_PER_SEC, OVERSIZE_BAN_SCORE,
+    RATE_LIMIT_BAN_SCORE,
+};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
 use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
 use crate::v2::{
-    open_v2, open_v2_with_wire, read_v2_contents, read_v2_frame, write_v2_contents, write_v2_msg,
-    V2Reader, V2Writer,
+    open_v2, open_v2_with_wire, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader,
+    V2Writer,
 };
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
@@ -81,6 +84,11 @@ pub const ADDRFETCH_TIMEOUT_SECS: u64 = 300;
 /// On a reorg larger than this, announce via inv instead of a header list.
 #[doc(hidden)]
 pub const MAX_BLOCKS_TO_ANNOUNCE: u32 = 8;
+
+/// Header-store probes per `inv` message for non-connected, non-pending block
+/// hashes. Fits one announcement burst and checks the last block first.
+#[doc(hidden)]
+pub const MAX_INV_BLOCK_HEADER_PROBES: usize = MAX_BLOCKS_TO_ANNOUNCE as usize;
 
 /// Quiet period before announcing a reorg tip. A direct child of the header we
 /// already sent goes out immediately. `p2p_sendheaders` part 3 needs the whole
@@ -389,13 +397,14 @@ pub fn note_frame_rate(
     first_body || rate.note(frame.payload_len())
 }
 
-/// Heavy frames (`block`, `headers`, `notfound`) already read while a decode
-/// permit is held. Tip-follow asks for [`MAX_SERVE_BLOCKS`] bodies, and a
-/// Core versionbits test sends a period of unsolicited bodies (144), so the
-/// cap leaves room for both without treating that burst as a flood. Cheap
-/// frames (`tx`, `inv`, ping) use [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst
-/// behind one block is not a disconnect. Heavy bytes also share a process
-/// cap of the blocking-pool size times [`DECODE_Q_MAX_BYTES`].
+/// Heavy frames (`block`, `headers`, `notfound`, and `inv` / `getdata` larger
+/// than 64 entries) already read while a decode permit is held. Tip-follow asks
+/// for [`MAX_SERVE_BLOCKS`] bodies, and a Core versionbits test sends a period
+/// of unsolicited bodies (144), so the cap leaves room for both without
+/// treating that burst as a flood. Cheap frames (`tx`, small `inv`, ping) use
+/// [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst behind one block is not a
+/// disconnect. Heavy bytes also share a process cap of the blocking-pool size
+/// times [`DECODE_Q_MAX_BYTES`].
 pub const DECODE_Q_MAX_FRAMES: usize = 256;
 pub const DECODE_Q_MAX_CHEAP_FRAMES: usize = 1024;
 pub const DECODE_Q_MAX_BYTES: usize =
@@ -532,9 +541,11 @@ impl DecodeQueue {
         self.account(n, heavy);
     }
 
-    /// Queue one frame already taken off the socket. `heavy` matches the
-    /// spawn decision (`block`, `headers`, `notfound`). `true` when the peer
-    /// has now passed a cap and must be disconnected after a drain.
+    /// Queue one frame already taken off the socket. `heavy` matches
+    /// [`crate::codec::FramedMessage::decode_is_cpu_heavy`] (`block`,
+    /// `headers`, `notfound`, and `inv` / `getdata` larger than 64 entries).
+    /// `true` when the peer has now passed a cap and must be disconnected
+    /// after a drain.
     fn push(
         &mut self,
         rx: DecodeRx,
@@ -647,13 +658,14 @@ fn empty_no_base() -> &'static NoBaseMap {
 #[doc(hidden)]
 pub const MAX_MARK_HOPS: usize = 16;
 
-/// Steps from `hash` to the unknown parent its mark leads to, following up
-/// to [`MAX_MARK_HOPS`] roots that are marked themselves. `None` when `hash`
-/// is unmarked or the chain of roots reaches genesis or a header we have.
-fn no_base_depth(hub: &ChainHub, no_base: &NoBaseMap, hash: &BlockHash) -> Option<u32> {
+fn no_base_depth_with(
+    no_base: &NoBaseMap,
+    hash: &BlockHash,
+    mut has_root: impl FnMut(&BlockHash) -> bool,
+) -> Option<u32> {
     let (mut root, mut depth) = *no_base.get(hash)?;
     for _ in 0..MAX_MARK_HOPS {
-        if is_genesis_hash(&root) || hub.knows_header(&root) {
+        if is_genesis_hash(&root) || has_root(&root) {
             return None;
         }
         let Some(&(next, more)) = no_base.get(&root) else {
@@ -663,6 +675,13 @@ fn no_base_depth(hub: &ChainHub, no_base: &NoBaseMap, hash: &BlockHash) -> Optio
         depth = depth.saturating_add(more);
     }
     Some(depth)
+}
+
+/// Steps from `hash` to the unknown parent its mark leads to, following up
+/// to [`MAX_MARK_HOPS`] roots that are marked themselves. `None` when `hash`
+/// is unmarked or the chain of roots reaches genesis or a header we have.
+fn no_base_depth(hub: &ChainHub, no_base: &NoBaseMap, hash: &BlockHash) -> Option<u32> {
+    no_base_depth_with(no_base, hash, |root| hub.knows_header(root))
 }
 
 /// A new hash at the cap is refused. The headers already held stay.
@@ -1064,6 +1083,10 @@ pub fn addr_relay_key(msg: &bitcoin::p2p::address::AddrV2Message) -> u64 {
 /// Interop size — do not change without a named reason to diverge
 /// (see COMPAT.md).
 pub const MAX_PCT_ADDR_TO_SEND: usize = 23;
+/// Core `ProcessAddrs`: relay at most this many addresses per incoming message.
+const MAX_ADDR_RELAY_SIZE: usize = 10;
+/// Core `ProcessAddrs`: relay only rows strictly newer than `now - 10min`.
+const ADDR_RELAY_MAX_AGE_SECS: u64 = 600;
 
 pub fn sendaddrv2_after_verack_log(peer: u64) -> String {
     format!("sendaddrv2 received after verack, disconnecting peer={peer}")
@@ -1608,8 +1631,10 @@ pub async fn run_feeler_inner(
         relay: false,
     };
     write_v2_msg(&mut writer, NetworkMessage::Version(version)).await?;
+    let policy = HandshakePolicy::plain();
+    let mut rate = handshake_rate(Some(peers));
     loop {
-        let frame = read_v2_frame(&mut reader, magic).await?;
+        let frame = read_handshake_frame(&mut reader, magic, &policy, &mut rate).await?;
         if command_str(&frame.command) != "version" {
             continue;
         }
@@ -1648,10 +1673,83 @@ pub fn fail_if_handshake_timed_out(policy: &HandshakePolicy<'_>) -> Result<(), N
     Err(NetError::Timeout)
 }
 
+/// Limits for one handshake. A hub can tighten them for tests. Production
+/// hubs leave both at zero and use the peer-DoS defaults.
+fn handshake_rate(peers: Option<&crate::peers::PeerHub>) -> HandshakeRate {
+    let Some(peers) = peers else {
+        return HandshakeRate::default_limits();
+    };
+    let (msgs, bytes) = peers.handshake_limits();
+    if msgs == 0 && bytes == 0 {
+        return HandshakeRate::default_limits();
+    }
+    HandshakeRate::new(PeerRateLimiter::new(
+        if msgs == 0 {
+            DEFAULT_MAX_MSGS_PER_SEC
+        } else {
+            msgs
+        },
+        if bytes == 0 {
+            DEFAULT_MAX_BYTES_PER_SEC
+        } else {
+            bytes
+        },
+    ))
+}
+
+/// Per-peer message and byte rate state across the VERSION/VERACK handshake.
+#[doc(hidden)]
+pub struct HandshakeRate {
+    rate: PeerRateLimiter,
+    ban_score: u32,
+}
+
+impl HandshakeRate {
+    pub fn new(rate: PeerRateLimiter) -> Self {
+        Self { rate, ban_score: 0 }
+    }
+
+    pub fn default_limits() -> Self {
+        Self::new(PeerRateLimiter::default_limits())
+    }
+
+    fn note_decoy(
+        &mut self,
+        payload_len: usize,
+        session: Option<&crate::peers::LivePeer>,
+    ) -> Result<(), NetError> {
+        if crate::peer_dos::decoy_stays(
+            &mut self.rate,
+            &mut self.ban_score,
+            payload_len,
+            BAN_SCORE_THRESHOLD,
+        ) {
+            return Ok(());
+        }
+        Err(threshold_disconnect(session))
+    }
+
+    fn note_frame(
+        &mut self,
+        payload_len: usize,
+        session: Option<&crate::peers::LivePeer>,
+    ) -> Result<(), NetError> {
+        if self.rate.note(payload_len) {
+            return Ok(());
+        }
+        self.ban_score = self.ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
+        if self.ban_score >= BAN_SCORE_THRESHOLD {
+            return Err(threshold_disconnect(session));
+        }
+        Err(rate_limit_disconnect(session))
+    }
+}
+
 pub async fn read_handshake_frame<R: FrameRead>(
     reader: &mut R,
     magic: Magic,
     policy: &HandshakePolicy<'_>,
+    rate: &mut HandshakeRate,
 ) -> Result<FramedMessage, NetError> {
     loop {
         fail_if_handshake_timed_out(policy)?;
@@ -1660,8 +1758,16 @@ pub async fn read_handshake_frame<R: FrameRead>(
                 return Err(NetError::Disconnected);
             }
         }
-        match tokio::time::timeout(Duration::from_millis(50), reader.read_frame(magic)).await {
-            Ok(Ok(frame)) => return Ok(frame),
+        match tokio::time::timeout(
+            Duration::from_millis(50),
+            reader.read_frame(magic, |n| rate.note_decoy(n, policy.session)),
+        )
+        .await
+        {
+            Ok(Ok(frame)) => {
+                rate.note_frame(frame.payload_len(), policy.session)?;
+                return Ok(frame);
+            }
             Ok(Err(e)) => {
                 fail_if_handshake_timed_out(policy)?;
                 return Err(e);
@@ -1738,7 +1844,8 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
             .await?;
     }
 
-    let their_version = read_peer_version(reader, magic, &policy).await?;
+    let mut rate = handshake_rate(policy.peers);
+    let their_version = read_peer_version(reader, magic, &policy, &mut rate).await?;
 
     if inbound {
         if let Some(peers) = policy.peers {
@@ -1773,7 +1880,7 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
         writer.write_msg(NetworkMessage::SendAddrV2).await?;
     }
     writer.write_msg(NetworkMessage::Verack).await?;
-    wait_peer_verack(reader, magic, &policy, their_version.version).await?;
+    wait_peer_verack(reader, magic, &policy, their_version.version, &mut rate).await?;
 
     nonce_guard.clear = false;
     if let Some(peers) = policy.peers {
@@ -1788,7 +1895,7 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
 fn is_pre_verack_command(cmd: &str) -> bool {
     matches!(
         cmd,
-        "version" | "verack" | "wtxidrelay" | "sendaddrv2" | "sendtxrcncl" | "ping"
+        "verack" | "wtxidrelay" | "sendaddrv2" | "sendtxrcncl" | "ping"
     )
 }
 
@@ -1810,16 +1917,32 @@ pub async fn read_peer_version<R: FrameRead>(
     reader: &mut R,
     magic: Magic,
     policy: &HandshakePolicy<'_>,
+    rate: &mut HandshakeRate,
 ) -> Result<VersionMessage, NetError> {
     loop {
-        let frame = read_handshake_frame(reader, magic, policy).await?;
+        let frame = read_handshake_frame(reader, magic, policy, rate).await?;
         let cmd12 = frame.command;
         if !matches!(command_str(&cmd12), "version" | "verack") {
             log_non_version_before_handshake(policy, &cmd12)?;
             continue;
         }
         let payload_len = frame.payload_len();
-        let msg = frame.try_decode()?;
+        let msg = match frame.try_decode() {
+            Ok(msg) => msg,
+            Err(e) => {
+                if let Some(s) = policy.session {
+                    rbitcoin_log::debug!(
+                        P2p,
+                        "oversize version ({e}), disconnecting peer={}",
+                        s.id
+                    );
+                    if let Some(peers) = policy.peers {
+                        let _ = peers.disconnect_id(s.id);
+                    }
+                }
+                return Err(e);
+            }
+        };
         match msg.payload() {
             NetworkMessage::Version(v) => {
                 if (v.version as i32) < MIN_PEER_PROTO_VERSION {
@@ -1852,9 +1975,14 @@ pub async fn wait_peer_verack<R: FrameRead>(
     magic: Magic,
     policy: &HandshakePolicy<'_>,
     peer_version: u32,
+    rate: &mut HandshakeRate,
 ) -> Result<(), NetError> {
     loop {
-        let frame = read_handshake_frame(reader, magic, policy).await?;
+        let frame = read_handshake_frame(reader, magic, policy, rate).await?;
+        if frame.is_version() {
+            on_redundant_version(policy.session);
+            continue;
+        }
         let cmd12 = frame.command;
         let cmd = command_str(&cmd12);
         if !is_pre_verack_command(cmd) {
@@ -2373,9 +2501,8 @@ fn announce_ready_txid(
     // lower feefilter does not announce it (`p2p_feefilter.py`).
     let peer_min = session.map(|s| s.minfeefilter_sat_kvb()).unwrap_or(0);
     if peer_min > 0 {
-        let modified = i128::from(view.fee_sat)
-            .saturating_add(i128::from(mp.fee_delta(&txid)))
-            .max(0) as u64;
+        let modified =
+            rbitcoin_consensus::policy::modified_fee_sat(view.fee_sat, mp.fee_delta(&txid));
         let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(modified, view.weight);
         if rate < peer_min {
             if let Some(s) = session {
@@ -2447,9 +2574,7 @@ pub fn announce_fee_rate_sat_kvb(
 ) -> Option<u64> {
     let (fee, weight) = mp.try_get_live_meta(txid)?;
     // `prioritisetransaction` changes what we relay, not the base fee.
-    let modified = i128::from(fee)
-        .saturating_add(i128::from(mp.fee_delta(txid)))
-        .max(0) as u64;
+    let modified = rbitcoin_consensus::policy::modified_fee_sat(fee, mp.fee_delta(txid));
     Some(rbitcoin_consensus::policy::fee_rate_sat_per_kvb(
         modified, weight,
     ))
@@ -2915,6 +3040,10 @@ pub async fn peer_session_with(
                                 rbitcoin_log::info!("{line}");
                             }
                         }
+                        continue;
+                    }
+                    if frame.is_version() {
+                        on_redundant_version(session.as_deref());
                         continue;
                     }
                     let n_req = follow.requested_blocks.len();
@@ -3444,6 +3573,12 @@ pub fn maybe_expire_pending_cmpct(
     }
     for hash in stale {
         drop_pending_cmpct(follow, session, hash);
+        // Another peer's copy connected, so there is no body left to ask for.
+        // The ask goes too: left in flight, it times the peer out.
+        if hub.is_connected(&hash) {
+            follow.requested_blocks.remove(&hash);
+            continue;
+        }
         queue_block_getdata(
             hub,
             out,
@@ -3502,6 +3637,8 @@ pub struct PendingCmpct {
     pub partial: crate::compact::CmpctPartial,
     pub fill: Option<crate::compact::CmpctFillSets>,
     pub since: std::time::Instant,
+    /// Listed in `getpeerinfo.inflight` until `take_pending_cmpct`.
+    pub height: u32,
 }
 
 fn shortid_avail(
@@ -3843,6 +3980,16 @@ pub struct PeerFollowState {
 }
 
 impl PeerFollowState {
+    /// `(marks, parent keys, kid links)` in the parked no-base index.
+    pub fn no_base_counts(&self) -> (usize, usize, usize) {
+        let kid_links = self.pending_no_base_kids.values().map(HashSet::len).sum();
+        (
+            self.pending_no_base.len(),
+            self.pending_no_base_kids.len(),
+            kid_links,
+        )
+    }
+
     /// Core `vBlocksInFlight`: a body asked by `getdata`, or a compact
     /// block waiting on `blocktxn`.
     pub fn has_blocks_in_flight(&self) -> bool {
@@ -4118,6 +4265,10 @@ pub async fn handle_peer_frame(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
+    if frame.is_version() {
+        on_redundant_version(session);
+        return Ok(());
+    }
     let msg = match decode_framed_offload(frame).await {
         Ok(m) => m,
         Err(NetError::MessageTooLarge(n)) => {
@@ -4138,6 +4289,12 @@ pub async fn handle_decoded_peer_msg(
 ) -> Result<(), NetError> {
     match msg.into_payload() {
         NetworkMessage::GetData(inv) => serve_getdata(hub, out_tx, follow, session, inv).await?,
+        NetworkMessage::Inv(items) => {
+            if session.is_some_and(|s| s.send_over_budget()) {
+                return Ok(());
+            }
+            on_inv(hub, out_tx, follow, session, &items).await?
+        }
         NetworkMessage::GetHeaders(gh) => {
             if session.is_some_and(|s| s.send_over_budget()) {
                 return Ok(());
@@ -4198,10 +4355,6 @@ pub fn handle_peer_control_msg(
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<bool, NetError> {
     match payload {
-        // A second version only logs. The inventory path then ignores it, so
-        // the suite cannot tell this arm from the fallback.
-        #[cfg_attr(false, mutants::skip)]
-        NetworkMessage::Version(_) => on_redundant_version(session),
         NetworkMessage::Verack => on_redundant_verack(session),
         NetworkMessage::Ping(n) => on_ping(hub, out_tx, follow, session, *n)?,
         // Extra bytes after the nonce decode as Unknown. The pong still
@@ -4476,7 +4629,11 @@ pub fn handle_peer_inventory_msg(
     match payload {
         NetworkMessage::Addr(list) => on_addr_list(follow, session, list)?,
         NetworkMessage::AddrV2(list) => on_addrv2(follow, session, list)?,
-        NetworkMessage::Inv(items) => on_inv(hub, out_tx, follow, session, items)?,
+        NetworkMessage::Inv(_) => {
+            return Err(NetError::Protocol(
+                "inventory messages are not on the sync inventory path",
+            ));
+        }
         NetworkMessage::NotFound(items) => on_notfound(hub, session, items),
         NetworkMessage::MemPool
         | NetworkMessage::FilterLoad(_)
@@ -4697,77 +4854,91 @@ pub fn on_addrv2(
         learn_addrfetch_reply(s, list, n);
         return Ok(());
     }
-    if let Some(s) = session {
-        if let Some(ph) = s.peer_hub() {
-            // Node time, as the bucket's start (`connected_at`) is.
-            let now = s.clock_now();
-            let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
-            // One sanitized copy for the book and the relay, as Core
-            // `ProcessAddrs` rewrites an insane time before `RelayAddress`.
-            let rows: Vec<bitcoin::p2p::address::AddrV2Message> = list[..allow]
-                .iter()
-                .map(|a| {
-                    let mut a = a.clone();
-                    a.time = crate::seeds::learned_addr_time(a.time, now);
-                    a
-                })
-                .collect();
-            ph.learn_addrv2(s.net, &rows, now);
-            let mut neighbors: Vec<_> = ph
-                .live_peers()
-                .into_iter()
-                .filter(|other| {
-                    other.id != s.id && other.wants_addrv2() && other.writer().is_some()
-                })
-                .collect();
-            neighbors.sort_by_key(|other| other.id);
-            let own = ph.own_addrs();
-            let mut batches: Vec<Vec<bitcoin::p2p::address::AddrV2Message>> =
-                vec![Vec::new(); neighbors.len()];
-            for addr in &rows {
-                if crate::netaddr::addrv2_skip_relay(addr) {
-                    continue;
+    let Some(s) = session else {
+        return Ok(());
+    };
+    let Some(ph) = s.peer_hub() else {
+        return Ok(());
+    };
+    // Node time, as the bucket's start (`connected_at`) is.
+    let now = s.clock_now();
+    let allow = s.take_addr_tokens(n, now.saturating_mul(1000));
+    // One sanitized copy for the book and the relay, as Core
+    // `ProcessAddrs` rewrites an insane time before `RelayAddress`.
+    let rows: Vec<bitcoin::p2p::address::AddrV2Message> = list[..allow]
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.time = crate::seeds::learned_addr_time(a.time, now);
+            a
+        })
+        .collect();
+    ph.learn_addrv2(s.net, &rows, now);
+    if n > MAX_ADDR_RELAY_SIZE || rows.is_empty() {
+        return Ok(());
+    }
+    relay_addrv2(s.id, &ph, &rows, now)
+}
+
+fn relay_addrv2(
+    source_id: u64,
+    ph: &crate::peers::PeerHub,
+    rows: &[bitcoin::p2p::address::AddrV2Message],
+    now: u64,
+) -> Result<(), NetError> {
+    let mut neighbors: Vec<_> = ph
+        .live_peers()
+        .into_iter()
+        .filter(|other| other.id != source_id && other.wants_addrv2() && other.writer().is_some())
+        .collect();
+    if neighbors.is_empty() {
+        return Ok(());
+    }
+    neighbors.sort_by_key(|other| other.id);
+    let own = ph.own_addrs();
+    let min_relay_time = now.saturating_sub(ADDR_RELAY_MAX_AGE_SECS);
+    let mut batches: Vec<Vec<bitcoin::p2p::address::AddrV2Message>> =
+        vec![Vec::new(); neighbors.len()];
+    for addr in rows {
+        if u64::from(addr.time) <= min_relay_time {
+            continue;
+        }
+        if crate::netaddr::addrv2_skip_relay(addr) {
+            continue;
+        }
+        if crate::NetAddr::from_addrv2(addr).is_some_and(|a| own.contains(a)) {
+            continue;
+        }
+        let key = addr_relay_key(addr);
+        let n_dest = if neighbors.len() == 1 || key & 1 == 0 {
+            1
+        } else {
+            2
+        };
+        let start = (key as usize) % neighbors.len();
+        for step in 0..n_dest {
+            let idx = match step {
+                0 => start,
+                _ => {
+                    if start + 1 == neighbors.len() {
+                        0
+                    } else {
+                        start + 1
+                    }
                 }
-                if crate::NetAddr::from_addrv2(addr).is_some_and(|a| own.contains(a)) {
-                    continue;
-                }
-                let key = addr_relay_key(addr);
-                let n_dest = if neighbors.len() <= 1 {
-                    neighbors.len()
-                } else if key & 1 == 0 {
-                    1
-                } else {
-                    2
-                };
-                if n_dest == 0 {
-                    continue;
-                }
-                let start = (key as usize) % neighbors.len();
-                for step in 0..n_dest {
-                    let idx = match step {
-                        0 => start,
-                        _ => {
-                            if start + 1 == neighbors.len() {
-                                0
-                            } else {
-                                start + 1
-                            }
-                        }
-                    };
-                    batches[idx].push(addr.clone());
-                }
-            }
-            for (other, batch) in neighbors.iter().zip(batches) {
-                if batch.is_empty() {
-                    continue;
-                }
-                if let Some(tx) = other.writer() {
-                    let msg = NetworkMessage::AddrV2(batch);
-                    let sent = bitcoin::consensus::encode::serialize(&msg).len();
-                    rbitcoin_log::debug!(P2p, "{}", sending_addrv2_log(sent, other.id));
-                    tx.send(msg)?;
-                }
-            }
+            };
+            batches[idx].push(addr.clone());
+        }
+    }
+    for (other, batch) in neighbors.iter().zip(batches) {
+        if batch.is_empty() {
+            continue;
+        }
+        if let Some(tx) = other.writer() {
+            let msg = NetworkMessage::AddrV2(batch);
+            let sent = bitcoin::consensus::encode::serialize(&msg).len();
+            rbitcoin_log::debug!(P2p, "{}", sending_addrv2_log(sent, other.id));
+            tx.send(msg)?;
         }
     }
     Ok(())
@@ -5585,48 +5756,45 @@ pub fn getblocktxn_reply(
     })))
 }
 
-#[doc(hidden)]
-pub fn on_inv(
+struct BlockInvCheck {
+    best_known: Option<(Option<BlockHash>, Option<bitcoin::Work>)>,
+    can_ask_headers: bool,
+}
+
+struct BlockInvApply {
+    recent_blocks: Vec<BlockHash>,
+    best_known: Option<(BlockHash, bitcoin::Work)>,
+    ibd_challenge: bool,
+    unknown_for_headers: Option<BlockHash>,
+}
+
+struct CollectedInv {
+    blocks: Vec<BlockHash>,
+    want: Vec<Inventory>,
+    inv_tx_n: u64,
+    parent_capped: bool,
+    tx_inv_hex: Option<String>,
+}
+
+fn collect_inv_items(
     hub: &ChainHub,
-    out_tx: &PeerOutTx,
-    follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     items: &[Inventory],
-) -> Result<(), NetError> {
-    if items.len() > MAX_INV_SIZE {
-        misbehaving(&mut follow.ban_score, session);
-        return Ok(());
-    }
+) -> CollectedInv {
+    let mut blocks = Vec::new();
     let mut want = Vec::new();
     let mut inv_tx_n = 0u64;
     let mut parent_capped = false;
-    let mut need_headers = false;
     let mut tx_inv_hex: Option<String> = None;
     let mut seen_txids: HashSet<bitcoin::Txid> = HashSet::new();
     let mut seen_wtxids: HashSet<bitcoin::Wtxid> = HashSet::new();
-    let relay = !hub.in_ibd()
-        && (hub.mempool().map(|m| m.relay_enabled()).unwrap_or(false)
-            || session.is_some_and(|s| s.session_relay_perm()));
-    let mut path_work = PathWorkMemo::default();
+    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
+        || session.is_some_and(|s| s.session_relay_perm());
+    let mut relay: Option<bool> = None;
     let wtxid_peer_scan = std::cell::OnceCell::new();
     for item in items {
         match item {
-            Inventory::Block(h) | Inventory::WitnessBlock(h) => {
-                if let Some(s) = session {
-                    s.note_block_from_peer(*h);
-                }
-                note_advanced_best_known(
-                    hub,
-                    &mut path_work,
-                    &follow.pending_headers,
-                    session,
-                    *h,
-                    &follow.pending_no_base,
-                );
-                if on_inv_block_needs_headers(hub, follow, session, h) {
-                    need_headers = true;
-                }
-            }
+            Inventory::Block(h) | Inventory::WitnessBlock(h) => blocks.push(*h),
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
                 if tx_inv_hex.is_none() {
                     tx_inv_hex = Some(txid.to_string());
@@ -5641,10 +5809,11 @@ pub fn on_inv(
                 if !seen_txids.insert(*txid) {
                     continue;
                 }
+                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
                 if let Some(inv) = on_inv_txid(
                     hub,
                     session,
-                    relay,
+                    do_relay,
                     txid,
                     &mut parent_capped,
                     &wtxid_peer_scan,
@@ -5660,7 +5829,8 @@ pub fn on_inv(
                 if !seen_wtxids.insert(*wtxid) {
                     continue;
                 }
-                if let Some(inv) = on_inv_wtxid(hub, session, relay, wtxid, &mut parent_capped) {
+                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                if let Some(inv) = on_inv_wtxid(hub, session, do_relay, wtxid, &mut parent_capped) {
                     want.push(inv);
                     inv_tx_n = inv_tx_n.saturating_add(1);
                 }
@@ -5668,9 +5838,249 @@ pub fn on_inv(
             _ => {}
         }
     }
+    CollectedInv {
+        blocks,
+        want,
+        inv_tx_n,
+        parent_capped,
+        tx_inv_hex,
+    }
+}
+
+fn dedup_blocks_newest_first(blocks: &[BlockHash]) -> Vec<BlockHash> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &h in blocks.iter().rev() {
+        if seen.insert(h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn best_known_from_block_inv(
+    hub: &ChainHub,
+    pending: &HashMap<BlockHash, bitcoin::block::Header>,
+    no_base: &NoBaseMap,
+    unique_rev: &[BlockHash],
+    old: Option<BlockHash>,
+    old_work: Option<bitcoin::Work>,
+) -> Option<(BlockHash, bitcoin::Work)> {
+    let our_tip = hub.tip_hash();
+    let mut memo = PathWorkMemo::default();
+    let mut best_work = old.and_then(|h| {
+        memo.pending_path_work_stopping_with(hub, pending, h, no_base, |root| {
+            hub.is_connected(root)
+        })
+        .or(old_work)
+    });
+    let mut best_pending: Option<(usize, BlockHash, bitcoin::Work)> = None;
+    let mut max_connected: Option<(u32, usize, BlockHash)> = None;
+    for (idx, &h) in unique_rev.iter().rev().enumerate() {
+        if pending.contains_key(&h) || is_genesis_hash(&h) || our_tip == Some(h) {
+            let Some(work) =
+                memo.pending_path_work_stopping_with(hub, pending, h, no_base, |root| {
+                    hub.is_connected(root)
+                })
+            else {
+                continue;
+            };
+            if best_work.is_none_or(|cur| work >= cur) {
+                best_work = Some(work);
+                best_pending = Some((idx, h, work));
+            }
+            continue;
+        }
+        if let Some(height) = hub.query.published_height_of_hash(&h.to_byte_array()) {
+            if max_connected.is_none_or(|(best_h, _, _)| height.0 >= best_h) {
+                max_connected = Some((height.0, idx, h));
+            }
+        }
+    }
+    let mut chosen = best_pending;
+    if let Some((height, idx, h)) = max_connected {
+        if let Ok(work) = hub.work_through_height(height) {
+            let better = match chosen {
+                None => best_work.is_none_or(|cur| work >= cur),
+                Some((p_idx, _, p_work)) => work > p_work || (work == p_work && idx > p_idx),
+            };
+            if better {
+                chosen = Some((idx, h, work));
+            }
+        }
+    }
+    chosen.map(|(_, h, work)| (h, work))
+}
+
+fn probe_inv_unknown_block(
+    hub: &ChainHub,
+    pending: &HashMap<BlockHash, bitcoin::block::Header>,
+    unique_rev: &[BlockHash],
+    can_ask_headers: bool,
+) -> (bool, Option<BlockHash>) {
+    let want_ibd_challenge = hub.in_ibd() && !hub.header_inv_challenge_pending();
+    if !can_ask_headers && !want_ibd_challenge {
+        return (false, None);
+    }
+    let mut probes = 0usize;
+    for &h in unique_rev {
+        if hub.is_connected(&h) || pending.contains_key(&h) {
+            continue;
+        }
+        if probes >= MAX_INV_BLOCK_HEADER_PROBES {
+            break;
+        }
+        probes += 1;
+        if header_is_stored(hub, &h) {
+            continue;
+        }
+        return (want_ibd_challenge, can_ask_headers.then_some(h));
+    }
+    (false, None)
+}
+
+fn classify_block_inv(
+    hub: &ChainHub,
+    pending: &HashMap<BlockHash, bitcoin::block::Header>,
+    no_base: &NoBaseMap,
+    blocks: &[BlockHash],
+    check: BlockInvCheck,
+) -> BlockInvApply {
+    crate::reactor::assert_not_reactor("block inv lookup");
+    let unique_rev = dedup_blocks_newest_first(blocks);
+    let best_known = check.best_known.and_then(|(old, old_work)| {
+        best_known_from_block_inv(hub, pending, no_base, &unique_rev, old, old_work)
+    });
+    let (ibd_challenge, unknown_for_headers) =
+        probe_inv_unknown_block(hub, pending, &unique_rev, check.can_ask_headers);
+    let recent_blocks = unique_rev
+        .into_iter()
+        .take(crate::peers::LivePeer::RECENTLY_FROM_CAP)
+        .collect();
+    BlockInvApply {
+        recent_blocks,
+        best_known,
+        ibd_challenge,
+        unknown_for_headers,
+    }
+}
+
+struct PreSyncHeadersClaim<'a> {
+    hub: Arc<crate::peers::PeerHub>,
+    peer: &'a crate::peers::LivePeer,
+    hash: BlockHash,
+    claim_id: u64,
+    armed: bool,
+}
+
+impl Drop for PreSyncHeadersClaim<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.hub
+                .release_inv_headers_sync(self.peer, self.hash, self.claim_id);
+        }
+    }
+}
+
+async fn queue_inv_getheaders(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> Result<(), NetError> {
+    let mut claim = match session {
+        None => None,
+        Some(s) => {
+            let Some(ph) = s.peer_hub() else {
+                return Ok(());
+            };
+            match ph.grant_inv_headers_sync(s, hash) {
+                crate::peers::InvHeadersGrant::Denied => return Ok(()),
+                crate::peers::InvHeadersGrant::SyncPeer => None,
+                crate::peers::InvHeadersGrant::PreSyncClaim(claim_id) => {
+                    Some(PreSyncHeadersClaim {
+                        hub: ph,
+                        peer: s,
+                        hash,
+                        claim_id,
+                        armed: true,
+                    })
+                }
+            }
+        }
+    };
+    let locator = run_header_job(hub, |hub| {
+        crate::reactor::assert_not_reactor("block inv locator");
+        headers_sync_locator(hub, None)
+    })
+    .await?;
+    if queue_headers_locator(out_tx, session, locator).is_ok() {
+        if let Some(guard) = claim.as_mut() {
+            guard.armed = false;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_block_inv(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    blocks: Vec<BlockHash>,
+) -> Result<(), NetError> {
+    let can_ask_headers = match session {
+        None => true,
+        Some(s) => {
+            s.peer_hub().is_some()
+                && !s.is_awaiting_headers()
+                && (s.is_sync_started() || !s.has_asked_headers_for_inv())
+        }
+    };
+    let check = BlockInvCheck {
+        best_known: session.map(|s| (s.best_known(), s.best_known_work())),
+        can_ask_headers,
+    };
+    let no_base = Arc::clone(&follow.pending_no_base);
+    let pending = std::mem::take(&mut follow.pending_headers);
+    let (apply, pending) = run_header_job(hub, move |hub| {
+        let apply = classify_block_inv(hub, &pending, &no_base, &blocks, check);
+        (apply, pending)
+    })
+    .await?;
+    follow.pending_headers = pending;
+    if let Some(s) = session {
+        s.note_blocks_from_peer(&apply.recent_blocks);
+        if let Some((hash, work)) = apply.best_known {
+            s.note_best_known_with_work(hash, work);
+        }
+    }
+    if apply.ibd_challenge {
+        hub.note_header_inv_challenge();
+    }
+    if let Some(hash) = apply.unknown_for_headers {
+        queue_inv_getheaders(hub, out_tx, session, hash).await?;
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn on_inv(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    items: &[Inventory],
+) -> Result<(), NetError> {
+    if items.len() > MAX_INV_SIZE {
+        misbehaving(&mut follow.ban_score, session);
+        return Ok(());
+    }
+    let collected = collect_inv_items(hub, session, items);
     if let Some(mp) = hub.mempool() {
-        mp.note_inv_tx(inv_tx_n);
-        let gd_tx = want
+        mp.note_inv_tx(collected.inv_tx_n);
+        let gd_tx = collected
+            .want
             .iter()
             .filter(|i| {
                 matches!(
@@ -5683,11 +6093,11 @@ pub fn on_inv(
             .count() as u64;
         mp.note_getdata_tx(gd_tx);
     }
-    if parent_capped {
+    if collected.parent_capped {
         punish_disconnect(&mut follow.ban_score, session);
         return Ok(());
     }
-    if let Some(hx) = tx_inv_hex {
+    if let Some(hx) = collected.tx_inv_hex {
         if reject_unsolicited_tx(hub, session) {
             rbitcoin_log::info!(
                 "p2p: transaction ({hx}) inv sent in violation of protocol, disconnecting peer"
@@ -5696,35 +6106,13 @@ pub fn on_inv(
             return Ok(());
         }
     }
-    if need_headers {
-        let _ = queue_getheaders(out_tx, hub, session, true, None);
+    if !collected.want.is_empty() {
+        out_tx.send(NetworkMessage::GetData(collected.want))?;
     }
-    if !want.is_empty() {
-        out_tx.send(NetworkMessage::GetData(want))?;
+    if !collected.blocks.is_empty() {
+        apply_block_inv(hub, out_tx, follow, session, collected.blocks).await?;
     }
     Ok(())
-}
-
-#[doc(hidden)]
-pub fn on_inv_block_needs_headers(
-    hub: &ChainHub,
-    follow: &PeerFollowState,
-    session: Option<&crate::peers::LivePeer>,
-    h: &bitcoin::BlockHash,
-) -> bool {
-    if hub.is_connected(h) {
-        return false;
-    }
-    if hub.knows_header(h) || follow.pending_headers.contains_key(h) {
-        return false;
-    }
-    if hub.in_ibd() {
-        hub.note_header_inv_challenge();
-    }
-    session.is_none_or(|s| {
-        s.peer_hub()
-            .is_some_and(|ph| ph.should_getheaders_for_inv(s, *h))
-    })
 }
 
 #[doc(hidden)]
@@ -5735,16 +6123,20 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
     let Some(mp) = hub.mempool() else {
         return;
     };
-    for item in items {
-        let hash = match item {
-            Inventory::WTx(w) => w.to_byte_array(),
+    let mut hashes = items
+        .iter()
+        .filter_map(|item| match item {
+            Inventory::WTx(w) => Some(w.to_byte_array()),
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
-                txid.to_byte_array()
+                Some(txid.to_byte_array())
             }
-            _ => continue,
-        };
-        mp.note_tx_not_found(s.id, hash);
+            _ => None,
+        })
+        .peekable();
+    if hashes.peek().is_none() {
+        return;
     }
+    mp.note_tx_not_found(s.id, hashes);
 }
 
 #[doc(hidden)]
@@ -5810,13 +6202,16 @@ fn tx_inv_source(s: &crate::peers::LivePeer, wtxid_peers: bool) -> crate::tx_rel
     }
 }
 
+fn session_can_ask_back_local(session: Option<&crate::peers::LivePeer>) -> bool {
+    session.is_some_and(|s| s.conn_type != crate::peers::PeerConnType::BlockRelay)
+}
+
 fn asks_back_local_tx(
     mp: &crate::tx_relay::MempoolHub,
     session: Option<&crate::peers::LivePeer>,
     txid: &bitcoin::Txid,
 ) -> bool {
-    session.is_some_and(|s| s.conn_type != crate::peers::PeerConnType::BlockRelay)
-        && mp.skip_standing_inv(txid)
+    session_can_ask_back_local(session) && mp.skip_standing_inv(txid)
 }
 
 #[doc(hidden)]
@@ -5831,50 +6226,42 @@ pub fn on_inv_wtxid(
         return None;
     }
     let mp = hub.mempool()?;
-    if mp.try_recent_reject(wtxid) {
-        return None;
-    }
-    let ask_back = mp
-        .try_txid_for_wtxid(wtxid)
-        .is_some_and(|txid| asks_back_local_tx(mp, session, &txid));
-    if ask_back || !mp.try_contains_wtxid(wtxid) {
-        if let Some(s) = session {
-            match mp.note_inv_tx_requested(
-                tx_inv_source(s, false),
-                wtxid.to_byte_array(),
+    match mp.classify_wtxid_inv(
+        wtxid,
+        session.map(|s| (s.id, s)),
+        session_can_ask_back_local(session),
+    ) {
+        crate::tx_relay::WtxidInvState::Have => None,
+        crate::tx_relay::WtxidInvState::NewOrphanAnnouncer(s, missing) => {
+            if mp.try_schedule_orphan_parents(
+                &missing,
+                s.id,
+                tx_download_preferred(s),
                 s.clock_now(),
-                true,
             ) {
-                crate::tx_relay::ParentNote::RequestNow => {}
-                crate::tx_relay::ParentNote::Deferred => return None,
-                crate::tx_relay::ParentNote::PeerCapped => {
-                    *parent_capped = true;
-                    return None;
+                let _ = mp.add_orphan_announcer(wtxid, s.id);
+            }
+            None
+        }
+        crate::tx_relay::WtxidInvState::NeedFetch => {
+            if let Some(s) = session {
+                match mp.note_inv_tx_requested(
+                    tx_inv_source(s, false),
+                    wtxid.to_byte_array(),
+                    s.clock_now(),
+                    true,
+                ) {
+                    crate::tx_relay::ParentNote::RequestNow => {}
+                    crate::tx_relay::ParentNote::Deferred => return None,
+                    crate::tx_relay::ParentNote::PeerCapped => {
+                        *parent_capped = true;
+                        return None;
+                    }
                 }
             }
+            Some(Inventory::WTx(*wtxid))
         }
-        return Some(Inventory::WTx(*wtxid));
     }
-    let s = session?;
-    let tx = mp.try_orphan_tx_wtxid(wtxid)?;
-    note_parked_announcer(mp, s, &tx);
-    None
-}
-
-/// Core `AddTxAnnouncement` for a parked orphan: `s` becomes an announcer
-/// and is asked for the missing parents. An orphan with no parent left to
-/// fetch, such as one whose txid is already pooled, takes no announcer.
-fn note_parked_announcer(
-    mp: &crate::tx_relay::MempoolHub,
-    s: &crate::peers::LivePeer,
-    parked: &Transaction,
-) {
-    let missing = mp.orphan_getdata_parents(parked);
-    if missing.is_empty() {
-        return;
-    }
-    let _ = mp.add_orphan_announcer(&parked.compute_wtxid(), s.id);
-    mp.schedule_orphan_parents(&missing, s.id, tx_download_preferred(s), s.clock_now());
 }
 
 struct HeadersApply {
@@ -6874,14 +7261,15 @@ fn queue_headers_locator(
     session: Option<&crate::peers::LivePeer>,
     locator: Vec<BlockHash>,
 ) -> Result<(), NetError> {
-    if let Some(s) = session {
-        if s.is_awaiting_headers() {
-            return Ok(());
-        }
-        s.note_awaiting_headers();
+    if session.is_some_and(|s| s.is_awaiting_headers()) {
+        return Ok(());
     }
     let gh = GetHeadersMessage::new(locator, BlockHash::from_byte_array([0u8; 32]));
-    out.send(NetworkMessage::GetHeaders(gh))
+    out.send(NetworkMessage::GetHeaders(gh))?;
+    if let Some(s) = session {
+        s.note_awaiting_headers();
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -7205,13 +7593,28 @@ async fn finish_block_accept(
     }
 }
 
+/// Ends the `getblocktxn` request: the partial and its
+/// `getpeerinfo.inflight` height go together (Core `RemoveBlockRequest`).
+/// A fallback full-block `getdata` is not listed, as no full-block ask is.
+fn take_pending_cmpct(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> Option<PendingCmpct> {
+    let pc = follow.pending_cmpct.remove(&hash)?;
+    if let Some(s) = session {
+        s.clear_block_inflight(pc.height);
+    }
+    Some(pc)
+}
+
 #[doc(hidden)]
 pub fn drop_pending_cmpct(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) {
-    follow.pending_cmpct.remove(&hash);
+    take_pending_cmpct(follow, session, hash);
     if let Some(s) = session {
         s.release_cmpct_taken(hash);
     }
@@ -7233,9 +7636,6 @@ pub fn drop_connected_pending_cmpct(
         .copied()
         .collect();
     for hash in done {
-        if let (Some(s), Some(h)) = (session, hub.header_height(&hash)) {
-            s.clear_block_inflight(h);
-        }
         drop_pending_cmpct(follow, session, hash);
     }
 }
@@ -7249,7 +7649,13 @@ pub async fn on_cmpctblock(
 ) -> Result<(), NetError> {
     let hsi = cb.compact_block.clone();
     let hash = hsi.header.block_hash();
+    // The early rejects can move the peer's best block to this one.
+    let best_before = session.and_then(|s| s.best_known());
     if on_cmpctblock_reject_early(hub, follow, session, &hsi, hash)? {
+        return Ok(());
+    }
+    if hub.has_block(&hash) {
+        release_asks_on_stored_cmpct(hub, follow, best_before);
         return Ok(());
     }
     if hsi.header.prev_blockhash.to_byte_array() != [0u8; 32]
@@ -7319,6 +7725,8 @@ pub async fn on_cmpctblock(
             s.note_last_block_announcement();
         }
     }
+    // The header job awaits. A body another session stored meanwhile took its
+    // transactions out of the mempool, so a reconstruct would ask for them.
     if hub.has_block(&hash) {
         follow.requested_blocks.remove(&hash);
         return Ok(());
@@ -7618,6 +8026,13 @@ pub fn on_cmpct_need_txn(
         return Ok(());
     }
     let missing = partial.missing().to_vec();
+    let height = hub
+        .query
+        .height_of_hash(&hsi.header.prev_blockhash.to_byte_array())
+        .ok()
+        .flatten()
+        .map(|ht| ht.0.saturating_add(1))
+        .unwrap_or_else(|| hub.tip_height().unwrap_or(0).saturating_add(1));
     follow.pending_cmpct.insert(
         hash,
         PendingCmpct {
@@ -7625,17 +8040,11 @@ pub fn on_cmpct_need_txn(
             partial,
             fill: fill.map(|b| *b),
             since: std::time::Instant::now(),
+            height,
         },
     );
     if let Some(s) = session {
-        let h = hub
-            .query
-            .height_of_hash(&hsi.header.prev_blockhash.to_byte_array())
-            .ok()
-            .flatten()
-            .map(|ht| ht.0.saturating_add(1))
-            .unwrap_or_else(|| hub.tip_height().unwrap_or(0).saturating_add(1));
-        s.note_block_inflight(h);
+        s.note_block_inflight(height);
         s.note_blocks_requested(&[hash]);
     }
     out_tx.send(NetworkMessage::GetBlockTxn(GetBlockTxn {
@@ -7667,7 +8076,7 @@ pub async fn on_blocktxn(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    let Some(mut pc) = follow.pending_cmpct.remove(&hash) else {
+    let Some(mut pc) = take_pending_cmpct(follow, session, hash) else {
         follow.ban_score = follow.ban_score.saturating_add(5);
         return Ok(());
     };
@@ -7695,13 +8104,8 @@ pub async fn on_blocktxn_got_block(
     match accept_received_from_peer(hub, block.clone(), session).await {
         Ok(AcceptOutcome::Accepted { .. }) => {
             follow.requested_blocks.remove(&hash);
-            if let Some(s) = session {
-                if let Some(h) = hub.tip_height() {
-                    s.clear_block_inflight(h);
-                }
-                if let Some(ph) = s.peer_hub() {
-                    ph.clear_cmpct_fill(hash);
-                }
+            if let Some(ph) = session.and_then(|s| s.peer_hub()) {
+                ph.clear_cmpct_fill(hash);
             }
             drain_pending(
                 hub,
@@ -7855,23 +8259,36 @@ pub fn schedule_orphan_parent_getdata(
     session: Option<&crate::peers::LivePeer>,
     extra_from: &[u64],
 ) {
+    let missing: Vec<bitcoin::Txid> = mp.orphan_getdata_parents(tx).into_iter().collect();
+    let _ = schedule_orphan_parents_for_missing(mp, &missing, session, extra_from);
+}
+
+fn schedule_orphan_parents_for_missing(
+    mp: &crate::tx_relay::MempoolHub,
+    missing: &[bitcoin::Txid],
+    session: Option<&crate::peers::LivePeer>,
+    extra_from: &[u64],
+) -> (bool, Vec<u64>) {
     let Some(s) = session else {
-        return;
+        return (false, Vec::new());
     };
-    let missing = mp.orphan_getdata_parents(tx);
     let now = s.clock_now();
-    mp.schedule_orphan_parents(&missing, s.id, tx_download_preferred(s), now);
+    let sender_ok = mp.try_schedule_orphan_parents(missing, s.id, tx_download_preferred(s), now);
+    let mut scheduled_extra = Vec::new();
     let Some(ph) = s.peer_hub() else {
-        return;
+        return (sender_ok, scheduled_extra);
     };
     for id in extra_from {
         if *id == s.id {
             continue;
         }
         if let Some(p) = ph.live_peers().into_iter().find(|p| p.id == *id) {
-            mp.schedule_announcer_parents(&missing, p.id, tx_download_preferred(&p), now);
+            if mp.try_schedule_announcer_parents(missing, p.id, tx_download_preferred(&p), now) {
+                scheduled_extra.push(p.id);
+            }
         }
     }
+    (sender_ok, scheduled_extra)
 }
 
 #[doc(hidden)]
@@ -7917,22 +8334,24 @@ fn note_blocksonly_sender(
     }
 }
 
-/// The other announcers of a parked `tx` become its announcers. With a
-/// `session`, its missing parents are asked for from it and from the
-/// announcers still live.
-fn fetch_parked_parents(
-    mp: &crate::tx_relay::MempoolHub,
-    tx: &Transaction,
-    wtxid: &bitcoin::Wtxid,
+/// Record each live announcer only after `ParentTracker` accepts all missing
+/// parent rows for it (Core `MempoolRejectedTx` / `MaybeAddOrphanResolutionCandidate`),
+/// and roll back the sender's announcer entry off-reactor when its own tracker
+/// capacity is full.
+async fn fetch_parked_parents(
+    mp: &Arc<crate::tx_relay::MempoolHub>,
+    wtxid: bitcoin::Wtxid,
     session: Option<&crate::peers::LivePeer>,
     extra_from: &[u64],
 ) {
-    for p in extra_from {
-        let _ = mp.add_orphan_announcer(wtxid, *p);
-    }
-    if mp.try_orphan_missing(wtxid).is_some() {
-        schedule_orphan_parent_getdata(mp, tx, session, extra_from);
-    }
+    let Some(missing) = mp.parked_orphan_getdata_parents(wtxid).await else {
+        return;
+    };
+    let (sender_ok, scheduled_extra) =
+        schedule_orphan_parents_for_missing(mp, &missing, session, extra_from);
+    let remove_sender = session.filter(|_| !sender_ok).map(|s| s.id);
+    mp.finish_parked_orphan_announcers(wtxid, scheduled_extra, remove_sender)
+        .await;
 }
 
 /// Core `AlreadyHaveTx` for a received tx, which is dropped unvalidated: a
@@ -8046,10 +8465,10 @@ pub async fn on_tx(
                         }
                         TxAcceptLog::Park(_missing) => {
                             rbitcoin_log::debug!(Txrelay, "park {txid} missingorspent");
-                            fetch_parked_parents(mp, tx, &wtxid, session, &extra_from);
+                            fetch_parked_parents(mp, wtxid, session, &extra_from).await;
                         }
                         TxAcceptLog::ParentFetch(_missing) => {
-                            fetch_parked_parents(mp, tx, &wtxid, session, &extra_from);
+                            fetch_parked_parents(mp, wtxid, session, &extra_from).await;
                         }
                         TxAcceptLog::Reject => {
                             follow.ban_score =
@@ -8706,13 +9125,26 @@ impl PathWorkMemo {
         tip: BlockHash,
         no_base: &NoBaseMap,
     ) -> Option<bitcoin::Work> {
+        self.pending_path_work_stopping_with(hub, pending, tip, no_base, |root| {
+            hub.knows_header(root)
+        })
+    }
+
+    fn pending_path_work_stopping_with(
+        &mut self,
+        hub: &ChainHub,
+        pending: &HashMap<BlockHash, bitcoin::block::Header>,
+        tip: BlockHash,
+        no_base: &NoBaseMap,
+        mut has_root: impl FnMut(&BlockHash) -> bool,
+    ) -> Option<bitcoin::Work> {
         let our_tip = hub.tip_hash();
         memo_path_work(
             &mut self.pending_path,
             hub,
             tip,
             |h| {
-                if no_base_depth(hub, no_base, &h).is_some() {
+                if no_base_depth_with(no_base, &h, &mut has_root).is_some() {
                     return WorkStep::Dead;
                 }
                 if is_genesis_hash(&h) {
@@ -9519,6 +9951,40 @@ fn asks_off_path(requested: &HashSet<BlockHash>, path: &[BlockHash]) -> Vec<Bloc
 pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]) {
     for h in asks_off_path(requested.hashes(), path) {
         requested.remove(&h);
+    }
+}
+
+/// A compact block for a body we have returns before the parked headers are
+/// scored, so asks are released here without that walk. Asks for bodies we
+/// have go. When an ask or `best_before`, the peer's best block before this
+/// message, is a parked, unconnected header that reaches a header we have,
+/// every ask that cannot be on such a path goes too: one parked under an
+/// unknown parent, or neither parked nor stored. A stored header this session
+/// did not park may be on the path, so it stays.
+fn release_asks_on_stored_cmpct(
+    hub: &ChainHub,
+    follow: &mut PeerFollowState,
+    best_before: Option<BlockHash>,
+) {
+    let off_path = |h: &BlockHash| {
+        if follow.pending_headers.contains_key(h) {
+            no_base_depth(hub, &follow.pending_no_base, h).is_some()
+        } else {
+            !hub.knows_header(h)
+        }
+    };
+    let requested = follow.requested_blocks.hashes();
+    let connects =
+        requested.iter().copied().chain(best_before).any(|h| {
+            follow.pending_headers.contains_key(&h) && !off_path(&h) && !hub.is_connected(&h)
+        });
+    let gone: Vec<BlockHash> = requested
+        .iter()
+        .copied()
+        .filter(|h| hub.has_block(h) || (connects && off_path(h)))
+        .collect();
+    for h in gone {
+        follow.requested_blocks.remove(&h);
     }
 }
 

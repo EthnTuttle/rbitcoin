@@ -353,6 +353,20 @@ fn ignored_full_header_batch_does_not_page() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn run_on_inv(
+    hub: &ChainHub,
+    tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&rbitcoin_net::peers::LivePeer>,
+    items: &[Inventory],
+) -> Result<(), NetError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(on_inv(hub, tx, follow, session, items))
+}
+
 #[test]
 fn ibd_unknown_block_inv_does_not_getheaders() {
     use bitcoin::p2p::message_blockdata::Inventory;
@@ -363,7 +377,7 @@ fn ibd_unknown_block_inv_does_not_getheaders() {
     let (tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     let unknown = BlockHash::from_byte_array([0x44; 32]);
-    on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(unknown)]).unwrap();
+    run_on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(unknown)]).unwrap();
     assert!(
         matches!(
             rx.try_recv().unwrap().expect_msg(),
@@ -378,7 +392,7 @@ fn ibd_unknown_block_inv_does_not_getheaders() {
 
     hub.set_max_tip_age_secs(u64::MAX);
     assert!(!hub.in_ibd());
-    on_inv(
+    run_on_inv(
         &hub,
         &tx,
         &mut follow,
@@ -2051,6 +2065,7 @@ async fn blocktxn_for_a_pending_compact_enters_extra_compact() {
             },
             fill: None,
             since: std::time::Instant::now(),
+            height: 0,
         },
     );
     let (out_tx, _out_rx) = peer_out_channel();
@@ -2086,8 +2101,10 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = outbound_test_peer(&peers, 18481);
-    let block = genesis_block(Network::Regtest);
+    let mut block = genesis_block(Network::Regtest);
+    block.header.time += 1;
     let hash = block.block_hash();
+    assert!(!hub.has_block(&hash));
     let mut follow = PeerFollowState::new();
     follow.pending_cmpct.insert(
         hash,
@@ -2100,6 +2117,7 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
             },
             fill: None,
             since: std::time::Instant::now() - BLOCK_GETDATA_TIMEOUT - Duration::from_secs(1),
+            height: 0,
         },
     );
     let (out_tx, mut out_rx) = peer_out_channel();
@@ -4736,7 +4754,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     let unknown = bitcoin::Txid::from_byte_array([7; 32]);
-    on_inv(
+    run_on_inv(
         &hub,
         &out_tx,
         &mut follow,
@@ -4749,7 +4767,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
         vec![Inventory::WitnessTransaction(unknown)],
         "this peer's inv of an unknown tx is requested"
     );
-    on_inv(
+    run_on_inv(
         &hub,
         &out_tx,
         &mut follow,
@@ -4764,7 +4782,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
         vec![4],
         "an inv of a pooled tx adds no orphan announcer"
     );
-    on_inv(
+    run_on_inv(
         &hub,
         &out_tx,
         &mut follow,
@@ -7492,6 +7510,638 @@ async fn run_feeler_inner_drops_non_version_by_command() {
     res.expect("feeler must ignore non-version frames by command");
 }
 
+fn append_v2_packet(
+    out: &mut Vec<u8>,
+    cipher: &mut bip324::OutboundCipher,
+    plain: &[u8],
+    kind: bip324::PacketType,
+) {
+    let start = out.len();
+    let len = bip324::OutboundCipher::encryption_buffer_len(plain.len());
+    out.resize(start + len, 0);
+    cipher
+        .encrypt(plain, &mut out[start..start + len], kind, None)
+        .expect("encrypt v2 packet");
+}
+
+fn handshake_test_version(addr: SocketAddr, nonce: u64) -> VersionMessage {
+    VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    }
+}
+
+async fn write_v2_large_flood(
+    mut cipher: bip324::OutboundCipher,
+    mut raw_w: impl tokio::io::AsyncWrite + Unpin,
+    plain: Vec<u8>,
+    kind: bip324::PacketType,
+    count: usize,
+    tail: Option<Vec<u8>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut packet = vec![0u8; bip324::OutboundCipher::encryption_buffer_len(plain.len())];
+    for _ in 0..count {
+        cipher
+            .encrypt(&plain, &mut packet, kind, None)
+            .expect("encrypt large packet");
+        if raw_w.write_all(&packet).await.is_err() {
+            return;
+        }
+    }
+    if let Some(tail_plain) = tail {
+        let mut tail_pkt =
+            vec![0u8; bip324::OutboundCipher::encryption_buffer_len(tail_plain.len())];
+        cipher
+            .encrypt(
+                &tail_plain,
+                &mut tail_pkt,
+                bip324::PacketType::Genuine,
+                None,
+            )
+            .expect("encrypt tail packet");
+        let _ = raw_w.write_all(&tail_pkt).await;
+    }
+    let _ = raw_w.flush().await;
+}
+
+/// Coverage on this toolchain cannot push the production 4k-message and
+/// 16 MiB handshake window through in one second. The disconnect rules are
+/// the same at a smaller cap.
+const HANDSHAKE_TEST_MAX_MSGS: u32 = 32;
+const HANDSHAKE_TEST_MAX_BYTES: u64 = 30_000;
+const HANDSHAKE_TEST_FLOOD_MSGS: usize = HANDSHAKE_TEST_MAX_MSGS as usize + 4;
+const HANDSHAKE_TEST_BIG: usize = 20_000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
+    use bip324::PacketType;
+    use rbitcoin_net::v2::{encode_v2_contents, open_v2, read_v2_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_handshake_limits(HANDSHAKE_TEST_MAX_MSGS, HANDSHAKE_TEST_MAX_BYTES);
+    let ver = handshake_test_version(bind_addr, 71);
+    let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
+    let wtxid_bytes = encode_v2_contents(NetworkMessage::WtxidRelay).expect("encode wtxidrelay");
+    let addrv2_bytes = encode_v2_contents(NetworkMessage::SendAddrV2).expect("encode sendaddrv2");
+    let verack_bytes = encode_v2_contents(NetworkMessage::Verack).expect("encode verack");
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_ok = Arc::clone(&peers);
+    let ok_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_ok,
+            bind_addr,
+        )
+        .await
+    });
+    let (mut r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut pre_ver = Vec::new();
+    for _ in 0..5 {
+        append_v2_packet(&mut pre_ver, &mut cipher, &[0u8; 16], PacketType::Decoy);
+    }
+    append_v2_packet(&mut pre_ver, &mut cipher, &ver_bytes, PacketType::Genuine);
+    raw_w.write_all(&pre_ver).await.expect("write pre-version");
+    raw_w.flush().await.expect("flush pre-version");
+    loop {
+        let frame = read_v2_frame(&mut r, Magic::REGTEST)
+            .await
+            .expect("server handshake frame");
+        if framed_cmd(&frame) == "verack" {
+            break;
+        }
+    }
+    let mut pre_verack = Vec::new();
+    for _ in 0..5 {
+        append_v2_packet(&mut pre_verack, &mut cipher, &[0u8; 16], PacketType::Decoy);
+    }
+    append_v2_packet(
+        &mut pre_verack,
+        &mut cipher,
+        &wtxid_bytes,
+        PacketType::Genuine,
+    );
+    append_v2_packet(
+        &mut pre_verack,
+        &mut cipher,
+        &addrv2_bytes,
+        PacketType::Genuine,
+    );
+    append_v2_packet(
+        &mut pre_verack,
+        &mut cipher,
+        &verack_bytes,
+        PacketType::Genuine,
+    );
+    raw_w
+        .write_all(&pre_verack)
+        .await
+        .expect("write pre-verack");
+    raw_w.flush().await.expect("flush pre-verack");
+    let (got_ver, _, _, _, sess) = ok_task
+        .await
+        .expect("ok join")
+        .expect("ordinary handshake with small decoys must succeed");
+    assert_eq!(got_ver.nonce, 71);
+    assert!(sess.wtxid_relay());
+    assert!(sess.wants_addrv2());
+    peers.unregister(sess.id);
+
+    let msg_attacker = SocketAddr::from(([203, 0, 113, 10], 41001));
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let peers_msg = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            msg_attacker,
+            0,
+            "/rbitcoin:test/",
+            &peers_msg,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut flood = Vec::new();
+    for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
+        append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
+    }
+    append_v2_packet(&mut flood, &mut cipher, &ver_bytes, PacketType::Genuine);
+    append_v2_packet(&mut flood, &mut cipher, &verack_bytes, PacketType::Genuine);
+    let writer = tokio::spawn(async move {
+        let _ = raw_w.write_all(&flood).await;
+        let _ = raw_w.flush().await;
+    });
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("decoy message flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer misbehavior threshold"))),
+        "expected misbehavior threshold on decoy message flood, got {:?}",
+        res.err()
+    );
+    assert!(
+        peers.inbound_discouraged(SocketAddr::from(([203, 0, 113, 10], 49999)), bind_addr),
+        "decoy flood hitting misbehavior threshold must discourage the address"
+    );
+
+    let byte_attacker = SocketAddr::from(([203, 0, 113, 11], 41001));
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let peers_byte = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            byte_attacker,
+            0,
+            "/rbitcoin:test/",
+            &peers_byte,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut first = Vec::new();
+    append_v2_packet(&mut first, &mut cipher, &ver_bytes, PacketType::Genuine);
+    raw_w.write_all(&first).await.expect("write version");
+    raw_w.flush().await.expect("flush version");
+    let writer = tokio::spawn(write_v2_large_flood(
+        cipher,
+        raw_w,
+        vec![0u8; HANDSHAKE_TEST_BIG],
+        PacketType::Decoy,
+        4,
+        Some(verack_bytes),
+    ));
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("decoy byte flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer misbehavior threshold"))),
+        "expected misbehavior threshold on decoy byte flood, got {:?}",
+        res.err()
+    );
+    assert!(
+        peers.inbound_discouraged(SocketAddr::from(([203, 0, 113, 11], 49999)), bind_addr),
+        "decoy byte flood hitting misbehavior threshold must discourage the address"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() {
+    use bip324::PacketType;
+    use bitcoin::p2p::message::CommandString;
+    use rbitcoin_net::v2::{encode_v2_contents, open_v2};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_handshake_limits(HANDSHAKE_TEST_MAX_MSGS, HANDSHAKE_TEST_MAX_BYTES);
+    peers.set_mock_now(1_700_000_500);
+    let ver = handshake_test_version(bind_addr, 72);
+    let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
+    let ping_bytes = encode_v2_contents(NetworkMessage::Ping(1)).expect("encode ping");
+    let wtxid_bytes = encode_v2_contents(NetworkMessage::WtxidRelay).expect("encode wtxidrelay");
+    let verack_bytes = encode_v2_contents(NetworkMessage::Verack).expect("encode verack");
+
+    async fn run_pre_version_flood(
+        listener: &tokio::net::TcpListener,
+        bind_addr: SocketAddr,
+        peers: &Arc<rbitcoin_net::peers::PeerHub>,
+        their: SocketAddr,
+        ping_bytes: &[u8],
+        ver_bytes: &[u8],
+        verack_bytes: &[u8],
+    ) -> Result<
+        (
+            VersionMessage,
+            rbitcoin_net::v1::PeerReader,
+            rbitcoin_net::v1::PeerWriter,
+            std::net::TcpStream,
+            Arc<rbitcoin_net::peers::LivePeer>,
+        ),
+        NetError,
+    > {
+        use bip324::PacketType;
+        use rbitcoin_net::v2::open_v2;
+        use tokio::io::AsyncWriteExt;
+
+        let client = TcpStream::connect(bind_addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let peers = Arc::clone(peers);
+        let server_task = tokio::spawn(async move {
+            inbound_connect_and_handshake(
+                server,
+                Magic::REGTEST,
+                bind_addr,
+                their,
+                0,
+                "/rbitcoin:test/",
+                &peers,
+                bind_addr,
+            )
+            .await
+        });
+        let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+            .await
+            .expect("client open_v2");
+        let (mut cipher, mut raw_w) = w.into_inner();
+        let mut flood = Vec::new();
+        for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
+            append_v2_packet(&mut flood, &mut cipher, ping_bytes, PacketType::Genuine);
+        }
+        append_v2_packet(&mut flood, &mut cipher, ver_bytes, PacketType::Genuine);
+        append_v2_packet(&mut flood, &mut cipher, verack_bytes, PacketType::Genuine);
+        let writer = tokio::spawn(async move {
+            let _ = raw_w.write_all(&flood).await;
+            let _ = raw_w.flush().await;
+        });
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("pre-version flood must disconnect promptly")
+            .expect("server join");
+        let _ = writer.await;
+        res
+    }
+
+    let repeat_1 = SocketAddr::from(([203, 0, 113, 20], 41001));
+    let repeat_2 = SocketAddr::from(([203, 0, 113, 20], 41002));
+    let first = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        repeat_1,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    assert!(
+        matches!(first, Err(NetError::Protocol("peer rate limit"))),
+        "first pre-version frame flood must return peer rate limit, got {:?}",
+        first.err()
+    );
+    assert!(
+        !peers.inbound_discouraged(repeat_2, bind_addr),
+        "first rate-limit strike must not immediately discourage"
+    );
+    let second = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        repeat_2,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    assert!(
+        matches!(
+            second,
+            Err(NetError::Protocol("peer misbehavior threshold"))
+        ),
+        "second pre-version frame flood must escalate to threshold, got {:?}",
+        second.err()
+    );
+    assert!(
+        peers.inbound_discouraged(repeat_1, bind_addr),
+        "second rate-limit disconnect within window must discourage"
+    );
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_wtxid = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_wtxid,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut flood = Vec::new();
+    append_v2_packet(&mut flood, &mut cipher, &ver_bytes, PacketType::Genuine);
+    for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
+        append_v2_packet(&mut flood, &mut cipher, &wtxid_bytes, PacketType::Genuine);
+    }
+    append_v2_packet(&mut flood, &mut cipher, &verack_bytes, PacketType::Genuine);
+    let writer = tokio::spawn(async move {
+        let _ = raw_w.write_all(&flood).await;
+        let _ = raw_w.flush().await;
+    });
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("pre-verack wtxidrelay flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer rate limit"))),
+        "expected peer rate limit on pre-verack wtxidrelay flood, got {:?}",
+        res.err()
+    );
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_bytes = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_bytes,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut first = Vec::new();
+    append_v2_packet(&mut first, &mut cipher, &ver_bytes, PacketType::Genuine);
+    raw_w.write_all(&first).await.expect("write version");
+    raw_w.flush().await.expect("flush version");
+    let big_unknown = encode_v2_contents(NetworkMessage::Unknown {
+        command: CommandString::try_from_static("junk").expect("junk"),
+        payload: vec![0u8; HANDSHAKE_TEST_BIG],
+    })
+    .expect("encode junk");
+    let writer = tokio::spawn(write_v2_large_flood(
+        cipher,
+        raw_w,
+        big_unknown,
+        PacketType::Genuine,
+        4,
+        Some(verack_bytes.clone()),
+    ));
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("pre-verack byte flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer rate limit"))),
+        "expected peer rate limit on pre-verack byte flood, got {:?}",
+        res.err()
+    );
+
+    let noban_1 = SocketAddr::from(([203, 0, 113, 21], 41001));
+    let noban_2 = SocketAddr::from(([203, 0, 113, 21], 41002));
+    peers.set_noban(true);
+    let exempt_res = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        noban_1,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    peers.set_noban(false);
+    assert!(
+        matches!(exempt_res, Err(NetError::Protocol("peer rate limit"))),
+        "noban flood still disconnects, got {:?}",
+        exempt_res.err()
+    );
+    let follow_up = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        noban_2,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    assert!(
+        matches!(follow_up, Err(NetError::Protocol("peer rate limit"))),
+        "noban overflow must leave no strike for a later peer, got {:?}",
+        follow_up.err()
+    );
+    assert!(!peers.inbound_discouraged(noban_1, bind_addr));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
+    use bip324::PacketType;
+    use rbitcoin_net::v2::{encode_v2_contents, open_v2, read_v2_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_handshake_limits(HANDSHAKE_TEST_MAX_MSGS, HANDSHAKE_TEST_MAX_BYTES);
+    let ver = handshake_test_version(bind_addr, 73);
+    let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
+    let ping_bytes = encode_v2_contents(NetworkMessage::Ping(2)).expect("encode ping");
+    let verack_bytes = encode_v2_contents(NetworkMessage::Verack).expect("encode verack");
+
+    let outbound_peer = SocketAddr::from(([203, 0, 113, 30], 8333));
+    let provisional = peers.register_connecting(
+        outbound_peer,
+        bind_addr,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let ver_b = ver_bytes.clone();
+    let verack_b = verack_bytes.clone();
+    let responder = tokio::spawn(async move {
+        let (mut r, w, _, _) = open_v2(server, Magic::REGTEST, true)
+            .await
+            .expect("responder open_v2");
+        let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
+        let (mut cipher, mut raw_w) = w.into_inner();
+        let mut flood = Vec::new();
+        for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
+            append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
+        }
+        append_v2_packet(&mut flood, &mut cipher, &ver_b, PacketType::Genuine);
+        append_v2_packet(&mut flood, &mut cipher, &verack_b, PacketType::Genuine);
+        let _ = raw_w.write_all(&flood).await;
+        let _ = raw_w.flush().await;
+        (r, raw_w)
+    });
+    let out_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_and_handshake(
+            client,
+            Magic::REGTEST,
+            bind_addr,
+            outbound_peer,
+            0,
+            false,
+            "/rbitcoin:test/",
+            HandshakePolicy {
+                hub: None,
+                peers: Some(peers.as_ref()),
+                session: Some(provisional.as_ref()),
+                conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+            },
+        ),
+    )
+    .await
+    .expect("outbound decoy flood must disconnect promptly");
+    let _keep = responder.await;
+    peers.unregister(provisional.id);
+    assert!(
+        matches!(
+            out_res,
+            Err(NetError::Protocol("peer misbehavior threshold"))
+        ),
+        "expected misbehavior threshold on outbound decoy flood, got {:?}",
+        out_res.err()
+    );
+    assert!(
+        peers.net_discouraged(rbitcoin_net::NetAddr::Ip(outbound_peer)),
+        "outbound decoy flood must discourage the dialed address"
+    );
+
+    for (send_decoy, expect_err) in [
+        (true, "peer misbehavior threshold"),
+        (false, "peer rate limit"),
+    ] {
+        let client = TcpStream::connect(bind_addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let ver_b = ver_bytes.clone();
+        let ping_b = ping_bytes.clone();
+        let responder = tokio::spawn(async move {
+            let (mut r, w, _, _) = open_v2(server, Magic::REGTEST, true)
+                .await
+                .expect("responder open_v2");
+            let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
+            let (mut cipher, mut raw_w) = w.into_inner();
+            let mut flood = Vec::new();
+            for _ in 0..HANDSHAKE_TEST_FLOOD_MSGS {
+                if send_decoy {
+                    append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
+                } else {
+                    append_v2_packet(&mut flood, &mut cipher, &ping_b, PacketType::Genuine);
+                }
+            }
+            append_v2_packet(&mut flood, &mut cipher, &ver_b, PacketType::Genuine);
+            let _ = raw_w.write_all(&flood).await;
+            let _ = raw_w.flush().await;
+        });
+        let feeler_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_feeler_inner(
+                client,
+                Magic::REGTEST,
+                bind_addr,
+                bind_addr,
+                0,
+                "/rbitcoin:test/",
+                peers.as_ref(),
+            ),
+        )
+        .await
+        .expect("feeler flood must disconnect promptly");
+        let _ = responder.await;
+        assert!(
+            matches!(feeler_res, Err(NetError::Protocol(msg)) if msg == expect_err),
+            "expected {expect_err} on feeler flood (decoy={send_decoy}), got {feeler_res:?}"
+        );
+    }
+}
+
 /// GetData witness bytes must leave the writer before a queued header flood.
 #[test]
 fn outbound_write_batch_sends_getdata_before_headers() {
@@ -7980,7 +8630,9 @@ async fn inv_and_getdata_at_cap_stay_one_past_disconnects() {
     let block = Inventory::CompactBlock(hub.tip_hash().unwrap());
     let at_cap = vec![block; MAX_INV_SIZE];
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &out_tx, &mut follow, None, &at_cap).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, None, &at_cap)
+        .await
+        .unwrap();
     assert_eq!(
         follow.ban_score, 0,
         "exactly {MAX_INV_SIZE} inv items stay connected"
@@ -7988,7 +8640,9 @@ async fn inv_and_getdata_at_cap_stay_one_past_disconnects() {
     let mut over = at_cap;
     over.push(block);
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &out_tx, &mut follow, None, &over).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, None, &over)
+        .await
+        .unwrap();
     assert!(
         follow.ban_score >= BAN_SCORE_THRESHOLD,
         "one past the inv cap disconnects"
@@ -8907,6 +9561,7 @@ async fn inbound_tx_inv_is_asked_after_the_nonpref_delay() {
         Some(&peer),
         &[Inventory::WTx(wtxid)],
     )
+    .await
     .unwrap();
     rbitcoin_net::peer::queue_due_parent_getdata(&hub, &peer, &out_tx);
     assert!(getdata(&mut rx).is_empty(), "an inbound announcer waits");
@@ -8936,7 +9591,9 @@ async fn inv_getdata_charges_send_budget() {
     let (out_tx, _rx) = peer.open_out();
     let mut follow = PeerFollowState::new();
     let tx = Inventory::WitnessTransaction(Txid::from_byte_array([0x42; 32]));
-    on_inv(&hub, &out_tx, &mut follow, Some(&peer), &[tx]).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, Some(&peer), &[tx])
+        .await
+        .unwrap();
     assert!(
         peer.send_queued() > 0,
         "inv getdata must charge the send budget"
@@ -8991,6 +9648,7 @@ async fn inv_drops_repeated_tx_ids_within_one_message() {
             Inventory::WTx(w_same_bytes),
         ],
     )
+    .await
     .unwrap();
     assert_eq!(
         sole_getdata(&mut rx),
@@ -9019,13 +9677,606 @@ async fn inv_repeat_filter_resets_per_message() {
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     for round in 0..2 {
-        on_inv(&hub, &out_tx, &mut follow, None, &[Inventory::WTx(w)]).unwrap();
+        on_inv(&hub, &out_tx, &mut follow, None, &[Inventory::WTx(w)])
+            .await
+            .unwrap();
         assert_eq!(
             sole_getdata(&mut rx),
             vec![Inventory::WTx(w)],
             "round {round}: a later inv asks again"
         );
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Core `HaveTxFromPeer` / `MaybeAddOrphanResolutionCandidate`: repeat WTx INVs
+/// for a parked orphan from an existing announcer skip parent scanning, mempool
+/// write locks, and parent scheduling, while genuinely new announcers are still
+/// added and scheduled only for parents not yet pooled, confirmed, or rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeat_orphan_inv_from_existing_announcer_skips_parent_rescan_and_write_lock() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness, Wtxid};
+
+    let (dir, hub) = relay_hub("orphan-inv-repeat");
+    let hub = Arc::new(hub);
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let t0 = 10_000u64;
+    peers.set_mock_now(t0);
+    let peer_a = preferred_peer(&peers, 18510);
+    let peer_b = preferred_peer(&peers, 18511);
+    let peer_c = preferred_peer(&peers, 18512);
+    let peer_d = preferred_peer(&peers, 18513);
+
+    let parent_a_tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([0x11; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let parent_a = parent_a_tx.compute_txid();
+    let parent_b = Txid::from_byte_array([0x22; 32]);
+    let orphan = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(parent_a, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::from_slice(&[[0x01]]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(parent_b, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(9_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let wtxid = orphan.compute_wtxid();
+    let err = mp
+        .admit_from(
+            &orphan,
+            rbitcoin_net::tx_relay::TxOrigin::Relay(Some(peer_a.id)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_mempool::AcceptError::Orphaned { .. }),
+        "expected orphan park, got {err:?}"
+    );
+    let inv = [Inventory::WTx(wtxid)];
+    let due = t0 + rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS;
+
+    // Peer A is already the orphan's announcer: a repeat INV must short-circuit
+    // without touching ParentTracker or taking the mempool write lock.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(getdata_after_inv(&hub, &peer_a, &inv).await.is_empty());
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "existing orphan announcer must not touch parent_req"
+    );
+    assert!(
+        mp.take_due_parent_getdata(peer_a.id, due).is_empty(),
+        "existing orphan announcer must not be re-scheduled for parents"
+    );
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(mp);
+    let holder = std::thread::spawn(move || {
+        let _read_guard = mp_hold.lock_read();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+    let hub_task = Arc::clone(&hub);
+    let peer_a_task = Arc::clone(&peer_a);
+    let task = tokio::spawn(async move { getdata_after_inv(&hub_task, &peer_a_task, &inv).await });
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    let repeat_getdata = completed
+        .expect("repeat orphan inv from existing announcer must not block on mempool write lock")
+        .expect("repeat orphan inv task must not panic");
+    assert!(
+        repeat_getdata.is_empty(),
+        "repeat orphan inv from existing announcer must not request getdata"
+    );
+
+    // A genuinely new announcer (peer B) is added and scheduled for both parents.
+    assert!(getdata_after_inv(&hub, &peer_b, &inv).await.is_empty());
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&wtxid),
+        vec![peer_a.id, peer_b.id]
+    );
+    let mut due_b: Vec<[u8; 32]> = mp
+        .take_due_parent_getdata(peer_b.id, due)
+        .into_iter()
+        .map(|d| {
+            assert!(!d.wtxid, "orphan parent asks stay txid");
+            d.hash
+        })
+        .collect();
+    due_b.sort_unstable();
+    let mut want_both = vec![parent_a.to_byte_array(), parent_b.to_byte_array()];
+    want_both.sort_unstable();
+    assert_eq!(due_b, want_both);
+
+    // Repeated INVs from peer B across separate messages must short-circuit.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    for _ in 0..20 {
+        assert!(getdata_after_inv(&hub, &peer_b, &inv).await.is_empty());
+    }
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "cross-inv repeats from peer B must not scan parent_req"
+    );
+
+    // Once parent_a is confirmed, new announcer peer C is scheduled only for parent_b.
+    mp.note_recent_confirmed(&[parent_a_tx]);
+    assert!(getdata_after_inv(&hub, &peer_c, &inv).await.is_empty());
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&wtxid),
+        vec![peer_a.id, peer_b.id, peer_c.id]
+    );
+    assert!(
+        !mp.announcer_peers_for(&parent_a, &Wtxid::from_byte_array(parent_a.to_byte_array()))
+            .contains(&peer_c.id),
+        "recently confirmed parent must not be scheduled for peer C"
+    );
+    let after_b_exp = due + rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS;
+    let due_c = mp.take_due_parent_getdata(peer_c.id, after_b_exp);
+    assert_eq!(due_c.len(), 1);
+    assert_eq!(due_c[0].hash, parent_b.to_byte_array());
+    assert!(!due_c[0].wtxid);
+
+    // Once all missing parents are confirmed/rejected, new announcer peer D is ignored.
+    mp.note_recent_reject_txid(parent_b);
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(getdata_after_inv(&hub, &peer_d, &inv).await.is_empty());
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&wtxid),
+        vec![peer_a.id, peer_b.id, peer_c.id],
+        "no announcer added when no missing parents remain"
+    );
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+    assert!(mp
+        .take_due_parent_getdata(
+            peer_d.id,
+            after_b_exp + rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS
+        )
+        .is_empty());
+
+    // An orphan whose only missing parent is already parked as a non-segwit orphan
+    // also has no parent left to fetch, so peer D is not added as an announcer.
+    let parked_parent = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([0x33; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let parked_parent_id = parked_parent.compute_txid();
+    let err = mp
+        .admit_from(
+            &parked_parent,
+            rbitcoin_net::tx_relay::TxOrigin::Relay(Some(peer_a.id)),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        rbitcoin_mempool::AcceptError::Orphaned { .. }
+    ));
+    let child_of_parked = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(parked_parent_id, 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::from_slice(&[[0x02]]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(8_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let child_wtxid = child_of_parked.compute_wtxid();
+    let err = mp
+        .admit_from(
+            &child_of_parked,
+            rbitcoin_net::tx_relay::TxOrigin::Relay(Some(peer_a.id)),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        rbitcoin_mempool::AcceptError::Orphaned { .. }
+    ));
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        getdata_after_inv(&hub, &peer_d, &[Inventory::WTx(child_wtxid)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&child_wtxid),
+        vec![peer_a.id],
+        "orphan whose only parent is already parked adds no new announcer"
+    );
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+
+    // An orphan whose first parent was pooled at park time and later evicted
+    // still asks a new announcer for both input parents (Core GetUniqueParents).
+    // If that peer lacks tracker capacity, it is not recorded as an announcer
+    // until capacity frees up and a later INV schedules all parents.
+    let evicted_parent = Txid::from_byte_array([0x44; 32]);
+    let still_missing = Txid::from_byte_array([0x55; 32]);
+    let evicted_orphan = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(evicted_parent, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::from_slice(&[[0x03]]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(still_missing, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(7_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let evicted_wtxid = evicted_orphan.compute_wtxid();
+    assert!(mp.lock_write().orphanage.insert_from(
+        evicted_orphan,
+        std::collections::BTreeSet::from([still_missing]),
+        Some(peer_a.id),
+    ));
+    let peer_e = preferred_peer(&peers, 18514);
+    let cap = rbitcoin_net::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
+    for i in 0..(cap - 1) as u32 {
+        let mut h = [0xc1; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        mp.note_inv_tx_requested(
+            rbitcoin_net::tx_relay::InvSource {
+                relay_perm: true,
+                ..rbitcoin_net::tx_relay::InvSource::new(peer_e.id, true)
+            },
+            h,
+            t0,
+            true,
+        );
+    }
+    assert!(
+        getdata_after_inv(&hub, &peer_e, &[Inventory::WTx(evicted_wtxid)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&evicted_wtxid),
+        vec![peer_a.id],
+        "peer without room for all orphan parents must not be recorded as an announcer"
+    );
+    mp.forget_parent_anns_for_peer(peer_e.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_e, &[Inventory::WTx(evicted_wtxid)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&evicted_wtxid),
+        vec![peer_a.id, peer_e.id],
+        "peer retries and becomes an announcer once tracker room frees up"
+    );
+    let mut due_e: Vec<[u8; 32]> = mp
+        .take_due_parent_getdata(peer_e.id, due)
+        .into_iter()
+        .map(|d| {
+            assert!(!d.wtxid);
+            d.hash
+        })
+        .collect();
+    due_e.sort_unstable();
+    let mut want_evicted = vec![
+        evicted_parent.to_byte_array(),
+        still_missing.to_byte_array(),
+    ];
+    want_evicted.sort_unstable();
+    assert_eq!(
+        due_e, want_evicted,
+        "new announcer asks for evicted-after-park parent as well as originally missing parent"
+    );
+
+    // On `on_tx` parking, neither a capped sender nor a capped `extra_from`
+    // announcer stays recorded in the orphanage without accepted parent rows
+    // (Core `MempoolRejectedTx` / `MaybeAddOrphanResolutionCandidate`), so
+    // they can retry on a later INV once tracker room frees up.
+    let fill_peer_to = |peer_id: u64, count: usize, tag: u8| {
+        for i in 0..count as u32 {
+            let mut h = [tag; 32];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            mp.note_inv_tx_requested(
+                rbitcoin_net::tx_relay::InvSource {
+                    relay_perm: true,
+                    ..rbitcoin_net::tx_relay::InvSource::new(peer_id, true)
+                },
+                h,
+                t0,
+                true,
+            );
+        }
+    };
+    let two_parent_orphan = |p1: u8, p2: u8, mark: u8| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([p1; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::from_slice(&[[mark]]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([p2; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(6_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let peer_f = preferred_peer(&peers, 18515);
+    let peer_g = preferred_peer(&peers, 18516);
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    // 1. Capped sender with an uncapped extra_from peer: orphan stays parked
+    // under peer_g; peer_f is rolled back and succeeds on a later INV.
+    let tx_capped_sender = two_parent_orphan(0x61, 0x62, 0x04);
+    let w_capped_sender = tx_capped_sender.compute_wtxid();
+    assert_eq!(
+        getdata_after_inv(&hub, &peer_g, &[Inventory::WTx(w_capped_sender)]).await,
+        vec![Inventory::WTx(w_capped_sender)]
+    );
+    fill_peer_to(peer_f.id, cap - 1, 0xc2);
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_capped_sender)
+        .await
+        .unwrap();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_sender),
+        vec![peer_g.id],
+        "capped on_tx sender must not stay recorded in orphanage"
+    );
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_capped_sender)])
+            .await
+            .is_empty()
+    );
+    let mut want_fg = vec![peer_f.id, peer_g.id];
+    want_fg.sort_unstable();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_sender),
+        want_fg,
+        "previously capped on_tx sender becomes an announcer once room frees up"
+    );
+
+    // 2. Capped sender with no other announcer: orphan is not left stranded.
+    let tx_stranded = two_parent_orphan(0x63, 0x64, 0x05);
+    let w_stranded = tx_stranded.compute_wtxid();
+    fill_peer_to(peer_f.id, cap - 1, 0xc3);
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_stranded)
+        .await
+        .unwrap();
+    assert!(
+        !mp.lock_read().orphanage.contains_wtxid(&w_stranded),
+        "orphan with no candidate that fits under MAX_PARENT_ANN_PER_PEER must not stay parked"
+    );
+
+    // 3. Uncapped sender with a capped extra_from peer: peer_f is not added
+    // during on_tx and retries successfully on a later INV after room frees up.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    let tx_capped_extra = two_parent_orphan(0x65, 0x66, 0x06);
+    let w_capped_extra = tx_capped_extra.compute_wtxid();
+    assert_eq!(
+        getdata_after_inv(&hub, &peer_g, &[Inventory::WTx(w_capped_extra)]).await,
+        vec![Inventory::WTx(w_capped_extra)]
+    );
+    fill_peer_to(peer_f.id, cap - 1, 0xc4);
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_capped_extra)])
+            .await
+            .is_empty()
+    );
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_g), &tx_capped_extra)
+        .await
+        .unwrap();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_extra),
+        vec![peer_g.id],
+        "capped extra_from announcer must not be recorded in orphanage"
+    );
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_capped_extra)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_extra),
+        want_fg,
+        "previously capped extra_from peer becomes an announcer once room frees up"
+    );
+
+    // 4. Capped sender that already holds txid rows for all missing parents
+    // needs zero new rows: on_tx keeps the parked orphan and sender announcer.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    let tx_reused = two_parent_orphan(0x67, 0x68, 0x07);
+    let w_reused = tx_reused.compute_wtxid();
+    let reused_parents = [
+        Txid::from_byte_array([0x67; 32]),
+        Txid::from_byte_array([0x68; 32]),
+    ];
+    mp.schedule_orphan_parents(&reused_parents, peer_f.id, true, t0);
+    fill_peer_to(peer_f.id, cap - 2, 0xc5);
+    assert_eq!(
+        mp.parent_req
+            .lock()
+            .unwrap()
+            .ann_per_peer
+            .get(&peer_f.id)
+            .copied(),
+        Some(cap)
+    );
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_reused)
+        .await
+        .unwrap();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_reused),
+        vec![peer_f.id],
+        "capped sender whose parents already have txid rows must keep the parked orphan"
+    );
+    assert_eq!(
+        mp.parent_req
+            .lock()
+            .unwrap()
+            .ann_per_peer
+            .get(&peer_f.id)
+            .copied(),
+        Some(cap)
+    );
+
+    // 5. Orphan with a recently rejected parent is not parked; fetch_parked_parents
+    // sees confirmed absence off-reactor and schedules no parent rows.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    let rej_parent = Txid::from_byte_array([0x69; 32]);
+    let other_parent = Txid::from_byte_array([0x6a; 32]);
+    mp.note_recent_reject_txid(rej_parent);
+    let tx_rej_parent = two_parent_orphan(0x69, 0x6a, 0x08);
+    let w_rej_parent = tx_rej_parent.compute_wtxid();
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_rej_parent)
+        .await
+        .unwrap();
+    assert!(!mp.lock_read().orphanage.contains_wtxid(&w_rej_parent));
+    assert!(
+        mp.take_due_parent_getdata(peer_f.id, due).is_empty(),
+        "unparked orphan with rejected parent must not schedule {other_parent}"
+    );
+
+    // 6. Post-expiry Core parity (`HaveTxFromPeer` + `MakeCompleted`): after
+    // peer_f's sole parent request expires at GETDATA_TX_INTERVAL_SECS (60s),
+    // `expire_peer_inflight` deletes the last row while the orphanage announcer
+    // stays. A repeat orphan WTx inv from peer_f still returns in O(1) without
+    // re-scheduling the timed-out peer, while a direct parent inv from peer_f
+    // or another peer's orphan WTx inv still requests the missing parent.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    mp.forget_parent_anns_for_peer(peer_g.id);
+    let exp_parent = Txid::from_byte_array([0x6b; 32]);
+    let tx_exp_orphan = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(exp_parent, 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::from_slice(&[[0x09]]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(6_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let w_exp_orphan = tx_exp_orphan.compute_wtxid();
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_exp_orphan)
+        .await
+        .unwrap();
+    let first_ask = mp.take_due_parent_getdata(peer_f.id, due);
+    assert_eq!(first_ask.len(), 1);
+    assert_eq!(first_ask[0].hash, exp_parent.to_byte_array());
+    let expired = due + rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS;
+    assert!(
+        mp.take_due_parent_getdata(peer_f.id, expired).is_empty(),
+        "timed-out parent row is deleted once it is the last announcer"
+    );
+    assert!(
+        !mp.parent_req
+            .lock()
+            .unwrap()
+            .by_hash
+            .contains_key(&exp_parent.to_byte_array()),
+        "expire_peer_inflight drops the last failed slot like Core MakeCompleted"
+    );
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_exp_orphan)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "repeat orphan WTx inv after 60s expiry still skips parent_req via HaveTxFromPeer"
+    );
+    assert!(
+        mp.take_due_parent_getdata(
+            peer_f.id,
+            expired + rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS
+        )
+        .is_empty(),
+        "timed-out announcer is not re-scheduled by repeating the same orphan WTx inv"
+    );
+    peers.set_mock_now(expired);
+    assert_eq!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::Transaction(exp_parent)]).await,
+        vec![Inventory::WitnessTransaction(exp_parent)],
+        "direct parent inv still fetches after expiry"
+    );
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_g, &[Inventory::WTx(w_exp_orphan)])
+            .await
+            .is_empty()
+    );
+    let due_g = mp.take_due_parent_getdata(
+        peer_g.id,
+        expired + rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS,
+    );
+    assert_eq!(due_g.len(), 1);
+    assert_eq!(due_g[0].hash, exp_parent.to_byte_array());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -9054,8 +10305,12 @@ async fn notfound_makes_the_waiting_wtxid_peer_due() {
     let (tx1, mut rx1) = peer_out_channel();
     let (tx2, _rx2) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv).unwrap();
-    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv).unwrap();
+    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv)
+        .await
+        .unwrap();
+    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv)
+        .await
+        .unwrap();
     assert!(matches!(
         rx1.try_recv().unwrap().expect_msg(),
         NetworkMessage::GetData(_)
@@ -9110,8 +10365,12 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
         let (tx1, mut rx1) = peer_out_channel();
         let (tx2, _rx2) = peer_out_channel();
         let mut follow = PeerFollowState::new();
-        on_inv(&hub, &tx1, &mut follow, Some(&peer1), &[item]).unwrap();
-        on_inv(&hub, &tx2, &mut follow, Some(&peer2), &[item]).unwrap();
+        on_inv(&hub, &tx1, &mut follow, Some(&peer1), &[item])
+            .await
+            .unwrap();
+        on_inv(&hub, &tx2, &mut follow, Some(&peer2), &[item])
+            .await
+            .unwrap();
         assert!(matches!(
             rx1.try_recv().unwrap().expect_msg(),
             NetworkMessage::GetData(_)
@@ -9132,6 +10391,224 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
         assert!(!due[0].wtxid);
         assert_eq!(due[0].hash, txid.to_byte_array());
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Core `ReceivedNotFound` / `TxRequestTracker::ReceivedResponse`: duplicate
+/// entries and non-inflight hashes in a `MAX_INV_SIZE` `notfound` do not rescan
+/// `ParentTracker` slots, a peer with zero in-flight requests short-circuits
+/// with zero slot reads, and legitimate multi-hash `notfound`s still wake all
+/// waiting announcers.
+#[tokio::test]
+async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight() {
+    use bitcoin::{Txid, Wtxid};
+
+    let (dir, hub) = relay_hub("notfound-dedup");
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let noted = 1_000_000u64;
+    peers.set_mock_now(noted);
+    let peer_count = 20u16;
+    let live: Vec<_> = (0..peer_count)
+        .map(|i| preferred_peer(&peers, 18600 + i))
+        .collect();
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    let w1 = Wtxid::from_byte_array([0x11; 32]);
+    let w2 = Wtxid::from_byte_array([0x22; 32]);
+    let w_other = Wtxid::from_byte_array([0x33; 32]);
+    for peer in &live {
+        let _ = getdata_after_inv(&hub, peer, &[Inventory::WTx(w1), Inventory::WTx(w2)]).await;
+    }
+    for peer in &live[1..] {
+        let _ = getdata_after_inv(&hub, peer, &[Inventory::WTx(w_other)]).await;
+    }
+
+    // Peer 0 keeps w2 in flight while flooding 50,000 notfound entries
+    // repeating w1 (in-flight) and w_other (held by peer 1 with 19 rows).
+    let mut flood = Vec::with_capacity(MAX_INV_SIZE);
+    flood.resize(MAX_INV_SIZE / 2, Inventory::WTx(w1));
+    flood.resize(MAX_INV_SIZE, Inventory::WTx(w_other));
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(flood),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * u64::from(peer_count),
+        "duplicate/non-inflight notfound scanned {steps} rows for one in-flight hash"
+    );
+    let due = mp.take_due_parent_getdata(live[1].id, noted);
+    assert_eq!(
+        due.len(),
+        1,
+        "waiter wakes for w1 only while w2 stays in flight"
+    );
+    assert_eq!(due[0].hash, w1.to_byte_array());
+    assert!(due[0].wtxid);
+    assert!(
+        mp.take_due_parent_getdata(live[2].id, noted).is_empty(),
+        "w_other stays in flight at peer 1"
+    );
+
+    // Repeating peer 0's last in-flight hash 50,000 times clears it once and breaks early.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WTx(w2); MAX_INV_SIZE]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * u64::from(peer_count),
+        "50,000 repeats of the last in-flight hash scanned {steps} rows"
+    );
+    let due = mp.take_due_parent_getdata(live[1].id, noted);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].hash, w2.to_byte_array());
+    assert!(due[0].wtxid);
+
+    // Peer 0 now has zero in-flight requests: a 50,000-entry notfound reads zero slots.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WTx(w_other); MAX_INV_SIZE]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "peer with zero in-flight requests must not touch by_hash"
+    );
+
+    // Legitimate multi-hash notfound mixing block, txid, and wtxid entries wakes waiters.
+    let txid_a = Txid::from_byte_array([0x44; 32]);
+    let wtxid_b = Wtxid::from_byte_array([0x55; 32]);
+    let _ = getdata_after_inv(
+        &hub,
+        &live[2],
+        &[
+            Inventory::WitnessTransaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ],
+    )
+    .await;
+    let _ = getdata_after_inv(
+        &hub,
+        &live[3],
+        &[
+            Inventory::WitnessTransaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ],
+    )
+    .await;
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x99; 32])),
+            Inventory::Transaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[2]),
+    )
+    .unwrap();
+    let mut due_3: Vec<([u8; 32], bool)> = mp
+        .take_due_parent_getdata(live[3].id, noted)
+        .into_iter()
+        .map(|d| (d.hash, d.wtxid))
+        .collect();
+    due_3.sort_unstable();
+    assert_eq!(
+        due_3,
+        vec![
+            (txid_a.to_byte_array(), false),
+            (wtxid_b.to_byte_array(), true),
+        ]
+    );
+
+    // Block-only notfound skips ParentTracker entirely even when the peer has
+    // in-flight transactions; trailing block entries after the peer's last
+    // in-flight match also do not touch ParentTracker.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x88; 32]));
+            100
+        ]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[1]),
+    )
+    .unwrap();
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+
+    // Same peer holding both txid and wtxid in flight for identical bytes releases
+    // both kinds from a single notfound entry, stopping before trailing blocks.
+    let same = [0x66; 32];
+    let same_txid = Txid::from_byte_array(same);
+    let same_wtxid = Wtxid::from_byte_array(same);
+    let _ = getdata_after_inv(
+        &hub,
+        &live[4],
+        &[
+            Inventory::WitnessTransaction(same_txid),
+            Inventory::WTx(same_wtxid),
+        ],
+    )
+    .await;
+    let _ = getdata_after_inv(&hub, &live[5], &[Inventory::WitnessTransaction(same_txid)]).await;
+    let _ = getdata_after_inv(&hub, &live[6], &[Inventory::WTx(same_wtxid)]).await;
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    let mut single_plus_blocks = Vec::with_capacity(MAX_INV_SIZE);
+    single_plus_blocks.push(Inventory::WTx(same_wtxid));
+    single_plus_blocks.resize(
+        MAX_INV_SIZE,
+        Inventory::Block(BlockHash::from_byte_array([0x77; 32])),
+    );
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(single_plus_blocks),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[4]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * 6,
+        "single entry clearing both kinds must not rescan slots, scanned {steps}"
+    );
+    let due_5 = mp.take_due_parent_getdata(live[5].id, noted);
+    assert_eq!(due_5.len(), 1);
+    assert_eq!(due_5[0].hash, same);
+    assert!(!due_5[0].wtxid);
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WitnessTransaction(same_txid)]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[5]),
+    )
+    .unwrap();
+    let due_6 = mp.take_due_parent_getdata(live[6].id, noted);
+    assert_eq!(due_6.len(), 1);
+    assert_eq!(due_6[0].hash, same);
+    assert!(due_6[0].wtxid);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -9160,8 +10637,12 @@ async fn second_wtxid_inv_waits_while_first_request_is_inflight() {
     let (tx1, mut rx1) = peer_out_channel();
     let (tx2, mut rx2) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv).unwrap();
-    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv).unwrap();
+    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv)
+        .await
+        .unwrap();
+    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv)
+        .await
+        .unwrap();
     match rx1.try_recv().unwrap().expect_msg() {
         NetworkMessage::GetData(v) => {
             assert_eq!(v, vec![Inventory::WTx(wtxid)]);
@@ -9246,6 +10727,7 @@ async fn other_peers_rows_do_not_skip_a_fresh_announcement() {
         Some(&peer),
         &[block, kept, fresh],
     )
+    .await
     .unwrap();
     assert_eq!(
         follow.ban_score, 0,
@@ -9291,14 +10773,16 @@ fn enable_tx_inv(dir: &impl AsRef<std::path::Path>, hub: &ChainHub) {
 }
 
 /// The items `on_inv` puts in its getdata after `peer` announces `items`.
-fn getdata_after_inv(
+async fn getdata_after_inv(
     hub: &ChainHub,
     peer: &rbitcoin_net::peers::LivePeer,
     items: &[Inventory],
 ) -> Vec<Inventory> {
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    on_inv(hub, &out_tx, &mut follow, Some(peer), items).unwrap();
+    on_inv(hub, &out_tx, &mut follow, Some(peer), items)
+        .await
+        .unwrap();
     let mut getdata = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         if let NetworkMessage::GetData(v) = msg.expect_msg() {
@@ -9332,14 +10816,16 @@ async fn overloaded_peer_waits_before_it_is_asked_for_one_more() {
         .map(|i| Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(i))))
         .collect();
     assert_eq!(
-        getdata_after_inv(&hub, &peer, &window),
+        getdata_after_inv(&hub, &peer, &window).await,
         window,
         "a peer with room in its window is asked at once"
     );
     let extra = announced_hash(MAX_PEER_TX_REQUEST_IN_FLIGHT as u32);
     let extra_inv = Inventory::WTx(bitcoin::Wtxid::from_byte_array(extra));
     assert!(
-        getdata_after_inv(&hub, &peer, &[extra_inv]).is_empty(),
+        getdata_after_inv(&hub, &peer, &[extra_inv])
+            .await
+            .is_empty(),
         "a peer with a full window is not asked at once"
     );
     assert!(
@@ -9369,12 +10855,12 @@ async fn relay_permitted_peer_is_asked_at_once_past_a_full_window() {
     let window: Vec<Inventory> = (0..MAX_PEER_TX_REQUEST_IN_FLIGHT as u32)
         .map(|i| Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(i))))
         .collect();
-    assert_eq!(getdata_after_inv(&hub, &peer, &window), window);
+    assert_eq!(getdata_after_inv(&hub, &peer, &window).await, window);
     let extra = Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(
         MAX_PEER_TX_REQUEST_IN_FLIGHT as u32,
     )));
     assert_eq!(
-        getdata_after_inv(&hub, &peer, &[extra]),
+        getdata_after_inv(&hub, &peer, &[extra]).await,
         vec![extra],
         "the relay permission keeps a full window from delaying the ask"
     );
@@ -9396,7 +10882,7 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
     let txid_peer = preferred_peer(&peers, 2);
     let alone = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(announced_hash(1)));
     assert_eq!(
-        getdata_after_inv(&hub, &txid_peer, &[alone]),
+        getdata_after_inv(&hub, &txid_peer, &[alone]).await,
         vec![alone],
         "no wtxid-relay peer is connected: asked at once"
     );
@@ -9406,7 +10892,9 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
     let waits = announced_hash(2);
     let waits_inv = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(waits));
     assert!(
-        getdata_after_inv(&hub, &txid_peer, &[waits_inv]).is_empty(),
+        getdata_after_inv(&hub, &txid_peer, &[waits_inv])
+            .await
+            .is_empty(),
         "a wtxid-relay peer is connected: the txid announcement waits"
     );
     assert!(mp
@@ -9419,7 +10907,7 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
 
     let by_wtxid = Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(3)));
     assert_eq!(
-        getdata_after_inv(&hub, &wtxid_peer, &[by_wtxid]),
+        getdata_after_inv(&hub, &wtxid_peer, &[by_wtxid]).await,
         vec![by_wtxid],
         "a wtxid announcement never waits for the txid delay"
     );
@@ -11500,6 +12988,76 @@ fn compact_filter_requests_read_the_store_off_the_reactor() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Block `inv` lookups run on the blocking pool, not on `tokio-rt-worker`
+/// (`assert_not_reactor` panics there), with bounded header-store probes.
+#[test]
+fn block_inv_reads_the_header_store_off_the_reactor() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-off-reactor");
+    hub.ensure_genesis().unwrap();
+    hub.set_max_tip_age_secs(u64::MAX);
+    let tip = hub.tip_header().unwrap();
+    let side = regtest_headers_after(&tip, 16);
+    hub.ensure_headers_batch(&side).unwrap();
+    let side_items: Vec<Inventory> = side
+        .iter()
+        .map(|h| Inventory::Block(h.block_hash()))
+        .collect();
+    let hub = hub.into_arc();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        tokio::spawn(async move {
+            let (out_tx, mut out_rx) = peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            let _ = hub.take_stored_header_lookups();
+            handle_peer_frame(
+                frame_for(NetworkMessage::Inv(side_items)),
+                &hub,
+                &out_tx,
+                &mut follow,
+                None,
+            )
+            .await
+            .expect("header-only inv");
+            assert_eq!(
+                hub.take_stored_header_lookups(),
+                MAX_INV_BLOCK_HEADER_PROBES as u64
+            );
+            assert!(out_rx.try_recv().is_err());
+
+            let flood: Vec<Inventory> = (0..MAX_INV_SIZE as u32)
+                .map(|i| {
+                    let mut b = [0x99; 32];
+                    b[..4].copy_from_slice(&i.to_le_bytes());
+                    Inventory::Block(BlockHash::from_byte_array(b))
+                })
+                .collect();
+            let _ = hub.take_stored_header_lookups();
+            handle_peer_frame(
+                frame_for(NetworkMessage::Inv(flood)),
+                &hub,
+                &out_tx,
+                &mut follow,
+                None,
+            )
+            .await
+            .expect("unknown block inv");
+            assert_eq!(hub.take_stored_header_lookups(), 1);
+            assert!(matches!(
+                out_rx.try_recv().expect("getheaders").expect_msg(),
+                NetworkMessage::GetHeaders(_)
+            ));
+        })
+        .await
+        .expect("reactor task")
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// [`on_compact_filters`] on a one-off runtime. A stack hub runs the
 /// filter read inline.
 fn serve_filters(
@@ -13141,7 +14699,7 @@ mod peer_session_pins {
         let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
         let (tx, mut rx) = peer_out_channel();
         let mut follow = PeerFollowState::new();
-        on_inv(
+        run_on_inv(
             &hub,
             &tx,
             &mut follow,
@@ -13155,7 +14713,8 @@ mod peer_session_pins {
         assert_eq!(follow.ban_score, 0);
     }
 
-    /// A block already held as a pending header is not a new header walk.
+    /// A block already held as a pending header is not a new header walk and
+    /// does not hit the header store.
     #[test]
     fn peer_inv_pending_header_needs_no_headers() {
         let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-pend");
@@ -13172,7 +14731,11 @@ mod peer_session_pins {
                 nonce: 0,
             },
         );
-        assert!(!on_inv_block_needs_headers(&hub, &follow, None, &hash));
+        let (tx, mut rx) = peer_out_channel();
+        let _ = hub.take_stored_header_lookups();
+        run_on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(hash)]).unwrap();
+        assert_eq!(hub.take_stored_header_lookups(), 0);
+        assert!(rx.try_recv().is_err());
     }
 
     fn mine_to(hub: &rbitcoin_net::chain::ChainHub, height: u32) {
@@ -13851,17 +15414,52 @@ mod peer_session_pins {
         }
     }
 
-    struct Queued(std::collections::VecDeque<rbitcoin_net::codec::FramedMessage>);
+    enum QueuedInput {
+        Frame(rbitcoin_net::codec::FramedMessage),
+        Decoy(usize),
+    }
+
+    struct Queued(std::collections::VecDeque<QueuedInput>);
+
+    impl Queued {
+        fn frames(frames: Vec<rbitcoin_net::codec::FramedMessage>) -> Self {
+            Self(frames.into_iter().map(QueuedInput::Frame).collect())
+        }
+    }
 
     impl rbitcoin_net::v1::FrameRead for Queued {
-        fn read_frame(
+        fn read_frame<D>(
             &mut self,
             _magic: bitcoin::p2p::Magic,
+            mut on_decoy: D,
         ) -> impl std::future::Future<
             Output = Result<rbitcoin_net::codec::FramedMessage, rbitcoin_net::error::NetError>,
-        > + Send {
-            let next = self.0.pop_front();
-            async move { next.ok_or(rbitcoin_net::error::NetError::Protocol("eof")) }
+        > + Send
+        where
+            D: FnMut(usize) -> Result<(), rbitcoin_net::error::NetError> + Send,
+        {
+            let mut next = Ok(None);
+            while let Some(item) = self.0.pop_front() {
+                match item {
+                    QueuedInput::Decoy(n) => {
+                        if let Err(e) = on_decoy(n) {
+                            next = Err(e);
+                            break;
+                        }
+                    }
+                    QueuedInput::Frame(frame) => {
+                        next = Ok(Some(frame));
+                        break;
+                    }
+                }
+            }
+            async move {
+                match next {
+                    Ok(Some(frame)) => Ok(frame),
+                    Ok(None) => Err(rbitcoin_net::error::NetError::Protocol("eof")),
+                    Err(e) => Err(e),
+                }
+            }
         }
     }
 
@@ -13880,24 +15478,20 @@ mod peer_session_pins {
             .enable_all()
             .build()
             .unwrap();
-        let mut ok = Queued(
-            vec![frame_for(NetworkMessage::Version(version_at(
-                MIN_PEER_PROTO_VERSION as u32,
-            )))]
-            .into(),
-        );
+        let mut ok = Queued::frames(vec![frame_for(NetworkMessage::Version(version_at(
+            MIN_PEER_PROTO_VERSION as u32,
+        )))]);
+        let mut rate = HandshakeRate::default_limits();
         let got = rt
-            .block_on(read_peer_version(&mut ok, magic, &policy))
+            .block_on(read_peer_version(&mut ok, magic, &policy, &mut rate))
             .expect("minimum version");
         assert_eq!(got.version, MIN_PEER_PROTO_VERSION as u32);
-        let mut old = Queued(
-            vec![frame_for(NetworkMessage::Version(version_at(
-                (MIN_PEER_PROTO_VERSION - 1) as u32,
-            )))]
-            .into(),
-        );
+        let mut old = Queued::frames(vec![frame_for(NetworkMessage::Version(version_at(
+            (MIN_PEER_PROTO_VERSION - 1) as u32,
+        )))]);
+        let mut old_rate = HandshakeRate::default_limits();
         let err = rt
-            .block_on(read_peer_version(&mut old, magic, &policy))
+            .block_on(read_peer_version(&mut old, magic, &policy, &mut old_rate))
             .expect_err("below the minimum");
         assert!(matches!(
             err,
@@ -13909,24 +15503,100 @@ mod peer_session_pins {
     #[test]
     fn peer_hs_wtxid_then_verack_finishes() {
         let magic = bitcoin::p2p::Magic::from(bitcoin::Network::Regtest);
-        let mut reader = Queued(
-            vec![
-                frame_for(NetworkMessage::WtxidRelay),
-                frame_for(NetworkMessage::Verack),
-            ]
-            .into(),
-        );
+        let mut reader = Queued::frames(vec![
+            frame_for(NetworkMessage::WtxidRelay),
+            frame_for(NetworkMessage::Verack),
+        ]);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let mut rate = HandshakeRate::default_limits();
         rt.block_on(wait_peer_verack(
             &mut reader,
             magic,
             &HandshakePolicy::plain(),
             WTXID_RELAY_VERSION,
+            &mut rate,
         ))
         .expect("verack");
+    }
+
+    /// A decoy overflow followed by a genuine frame overflow hits the
+    /// misbehavior threshold in one session, and both the rate window and
+    /// carried ban score survive a successful VERSION into VERACK.
+    #[test]
+    fn peer_hs_shared_rate_escalates_decoy_and_frame_across_phases() {
+        let magic = bitcoin::p2p::Magic::from(bitcoin::Network::Regtest);
+        let peers = PeerHub::new();
+        peers.set_mock_now(1_700_000_600);
+        let bind = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
+        let their = std::net::SocketAddr::from(([203, 0, 113, 40], 41001));
+        let sess = peers.register_connecting(their, bind, true, PeerConnType::Inbound);
+        let policy = HandshakePolicy {
+            hub: None,
+            peers: Some(peers.as_ref()),
+            session: Some(sess.as_ref()),
+            conn_type: PeerConnType::Inbound,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mut mixed = Queued(
+            vec![
+                QueuedInput::Decoy(16),
+                QueuedInput::Decoy(16),
+                QueuedInput::Decoy(16),
+                QueuedInput::Frame(frame_for(NetworkMessage::Version(version_at(70016)))),
+            ]
+            .into(),
+        );
+        let mut rate = HandshakeRate::new(rbitcoin_net::peer_dos::PeerRateLimiter::new(2, 10_000));
+        let err = rt
+            .block_on(read_peer_version(&mut mixed, magic, &policy, &mut rate))
+            .expect_err("decoy overflow + frame overflow must hit threshold");
+        assert!(matches!(
+            err,
+            rbitcoin_net::error::NetError::Protocol("peer misbehavior threshold")
+        ));
+        assert!(peers.inbound_discouraged(their, bind));
+
+        let their_across = std::net::SocketAddr::from(([203, 0, 113, 41], 41001));
+        let sess_across =
+            peers.register_connecting(their_across, bind, true, PeerConnType::Inbound);
+        let policy_across = HandshakePolicy {
+            hub: None,
+            peers: Some(peers.as_ref()),
+            session: Some(sess_across.as_ref()),
+            conn_type: PeerConnType::Inbound,
+        };
+        let ver_frame = frame_for(NetworkMessage::Version(version_at(70016)));
+        let byte_cap = (ver_frame.payload_len() + 64) as u64;
+        let mut across = Queued(
+            vec![
+                QueuedInput::Decoy(byte_cap as usize + 1),
+                QueuedInput::Frame(ver_frame),
+                QueuedInput::Frame(frame_for(NetworkMessage::Verack)),
+            ]
+            .into(),
+        );
+        let mut shared =
+            HandshakeRate::new(rbitcoin_net::peer_dos::PeerRateLimiter::new(1, byte_cap));
+        let err = rt.block_on(async {
+            read_peer_version(&mut across, magic, &policy_across, &mut shared)
+                .await
+                .expect("over-byte decoy scores without filling the 1-message slot for VERSION");
+            wait_peer_verack(&mut across, magic, &policy_across, 70016, &mut shared)
+                .await
+                .expect_err("VERACK past the shared window must combine with the carried ban score")
+        });
+        assert!(matches!(
+            err,
+            rbitcoin_net::error::NetError::Protocol("peer misbehavior threshold")
+        ));
+        assert!(peers.inbound_discouraged(their_across, bind));
     }
 
     /// Expiring the last block ask clears the window.

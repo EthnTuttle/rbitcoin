@@ -274,15 +274,35 @@ pub fn getblockheader(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
         .height_of_hash(&hash)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     {
-        return active_block_header(ctx, height, verbose);
+        if let Some((header_fk, rec)) = ctx
+            .query
+            .get_header_by_hash(&hash)
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+            .filter(|(_, r)| r.hash == hash)
+        {
+            let at = ActiveAt {
+                hash,
+                height,
+                header_fk,
+            };
+            return active_block_header(ctx, &at, &rec, verbose);
+        }
     }
+    off_chain_block_header(ctx, &hash, verbose)
+}
+
+fn off_chain_block_header(
+    ctx: &RpcContext,
+    hash: &[u8; 32],
+    verbose: bool,
+) -> Result<Value, Value> {
     // A held side block also has a header row (`hold_body` writes it), but
     // only the body knows `nTx`, so the body answers first.
-    let typed = BlockHash::from_byte_array(hash);
+    let typed = BlockHash::from_byte_array(*hash);
     if let Some(block) = ctx.chain.as_ref().and_then(|c| c.held_body(&typed)) {
         return held_header_value(ctx, &block, verbose);
     }
-    if let Some(loc) = off_chain_header(ctx, &hash)? {
+    if let Some(loc) = off_chain_header(ctx, hash)? {
         return off_chain_header_value(ctx, &loc, verbose);
     }
     Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
@@ -352,55 +372,98 @@ fn verbose_header_object(f: VerboseHeader<'_>) -> Value {
     obj
 }
 
-#[doc(hidden)]
-pub fn active_block_header(
+pub(crate) fn median_time_past_header(
     ctx: &RpcContext,
-    height: Height,
-    verbose: bool,
-) -> Result<Value, Value> {
-    let (_, rec) = ctx
-        .query
-        .header_at_height(height)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-    if !verbose {
-        let hdr = ctx
+    rec: &rbitcoin_store::HeaderRecord,
+) -> Result<u32, Value> {
+    let mut times = Vec::with_capacity(11);
+    times.push(rec.timestamp);
+    let mut fk = rec.prev_fk;
+    while times.len() < 11 && !fk.is_null() {
+        let parent = ctx
             .query
-            .wire_header_at_height(height)
+            .get_header(fk)
             .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-        return Ok(json!(header_hex(&hdr)?));
+        times.push(parent.timestamp);
+        fk = parent.prev_fk;
     }
-    let prev = if height.0 > 0 {
-        ctx.query
-            .header_at_height(Height(height.0 - 1))
-            .ok()
-            .flatten()
-            .map(|(_, r)| hash_hex_display(&r.hash))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    Ok(median_time_past_times(
+        MedianWindow::new(&times).map_err(|e| rpc_error(ERR_MISC, e))?,
+    ))
+}
+
+pub(crate) struct HeaderJsonFields<'a> {
+    pub header_fk: Fk,
+    pub height: Height,
+    pub prev_hash: Option<&'a str>,
+    pub chainwork: &'a str,
+    pub confirmations: i64,
+    pub nextblockhash: Option<&'a str>,
+}
+
+pub(crate) fn verbose_header_from_record(
+    ctx: &RpcContext,
+    rec: &rbitcoin_store::HeaderRecord,
+    fields: HeaderJsonFields<'_>,
+) -> Result<Value, Value> {
     let hash = hash_hex_display(&rec.hash);
     let merkle = hash_hex_display(&rec.merkle_root);
-    let chainwork = chainwork_hex(ctx, Some(height));
-    let next = nextblockhash_at(ctx, height);
+    let n_tx = ctx
+        .query
+        .header_tx_fks(fields.header_fk, Some(&rec.hash))
+        .ok()
+        .flatten()
+        .map(|v| v.len())
+        .unwrap_or(0);
     Ok(verbose_header_object(VerboseHeader {
         hash: &hash,
-        confirmations: json!(confirmations(ctx, height)),
-        height: Some(height.0),
+        confirmations: json!(fields.confirmations),
+        height: Some(fields.height.0),
         height_slot: HeaderHeightSlot::AfterConfirmations,
         version: rec.version,
         merkle_root: &merkle,
         time: rec.timestamp,
-        mediantime: rbitcoin_query::median_time_past(ctx.query.as_ref(), height)
-            .unwrap_or(rec.timestamp),
+        mediantime: median_time_past_header(ctx, rec)?,
         nonce: rec.nonce,
         bits: rec.bits,
-        chainwork: &chainwork,
-        n_tx: ctx.query.block_tx_fks(height).map(|v| v.len()).unwrap_or(0),
-        previousblockhash: Some(&prev),
-        nextblockhash: next.as_deref(),
+        chainwork: fields.chainwork,
+        n_tx,
+        previousblockhash: fields.prev_hash,
+        nextblockhash: fields.nextblockhash,
     }))
+}
+
+fn active_block_header(
+    ctx: &RpcContext,
+    at: &ActiveAt,
+    rec: &rbitcoin_store::HeaderRecord,
+    verbose: bool,
+) -> Result<Value, Value> {
+    if !verbose {
+        let hdr = ctx
+            .query
+            .wire_header_from_record(rec)
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+        return Ok(json!(header_hex(&hdr)?));
+    }
+    let prev = prev_hash_of(ctx, rec)?;
+    let chainwork = chainwork_hex(ctx, Some(at.height));
+    let mut obj = verbose_header_from_record(
+        ctx,
+        rec,
+        HeaderJsonFields {
+            header_fk: at.header_fk,
+            height: at.height,
+            prev_hash: Some(&prev),
+            chainwork: &chainwork,
+            confirmations: -1,
+            nextblockhash: None,
+        },
+    )?;
+    if !at.finish(ctx, &mut obj)? {
+        return off_chain_block_header(ctx, &at.hash, true);
+    }
+    Ok(obj)
 }
 
 #[doc(hidden)]
@@ -427,6 +490,7 @@ pub struct OffChainHeader {
     pub header_fk: rbitcoin_primitives::Fk,
     pub height: u32,
     pub prev_hash: Option<[u8; 32]>,
+    pub work: bitcoin::Work,
     pub chainwork: String,
     /// Median of this header and up to 10 ancestors (Core `GetMedianTimePast`).
     pub mediantime: u32,
@@ -467,7 +531,7 @@ pub fn off_chain_header(
                 header_fk,
                 (works.len() as u32).saturating_sub(1),
                 None,
-                rbitcoin_primitives::hex_encode(sum_header_work(works).to_be_bytes()),
+                sum_header_work(works),
                 &times,
             )?));
         }
@@ -501,7 +565,7 @@ pub fn off_chain_header(
                 header_fk,
                 height,
                 immediate_prev,
-                rbitcoin_primitives::hex_encode(cw.to_be_bytes()),
+                cw,
                 &times,
             )?));
         }
@@ -516,7 +580,7 @@ pub fn off_chain_done(
     header_fk: rbitcoin_primitives::Fk,
     height: u32,
     prev_hash: Option<[u8; 32]>,
-    chainwork: String,
+    work: bitcoin::Work,
     times: &[u32],
 ) -> Result<OffChainHeader, Value> {
     Ok(OffChainHeader {
@@ -524,7 +588,8 @@ pub fn off_chain_done(
         header_fk,
         height,
         prev_hash,
-        chainwork,
+        work,
+        chainwork: rbitcoin_primitives::hex_encode(work.to_be_bytes()),
         mediantime: median_time_past_times(
             MedianWindow::new(times).map_err(|e| rpc_error(ERR_MISC, e))?,
         ),
@@ -686,14 +751,10 @@ pub fn held_header_value(ctx: &RpcContext, block: &Block, verbose: bool) -> Resu
     }))
 }
 
-/// 32-byte BE chainwork hex (regtest = 2 per block). Empty store → 64 zeros.
-pub fn chainwork_hex(ctx: &RpcContext, through: Option<Height>) -> String {
-    let Some(tip) = through.or_else(|| ctx.query.tip_height()) else {
-        return "00".repeat(32);
-    };
+pub(crate) fn work_through_height(ctx: &RpcContext, tip: Height) -> bitcoin::Work {
     if let Some(hub) = ctx.chain.as_ref() {
         if let Ok(w) = hub.work_through_height(tip.0) {
-            return rbitcoin_primitives::hex_encode(w.to_be_bytes());
+            return w;
         }
     }
     let mut works = Vec::new();
@@ -702,11 +763,41 @@ pub fn chainwork_hex(ctx: &RpcContext, through: Option<Height>) -> String {
             works.push(hdr.work());
         }
     }
-    rbitcoin_primitives::hex_encode(
-        rbitcoin_net::sum_work(works.into_iter())
-            .unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
-            .to_be_bytes(),
-    )
+    rbitcoin_net::sum_work(works.into_iter()).unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
+}
+
+pub(crate) fn header_base_work(
+    ctx: &RpcContext,
+    height: Height,
+    fk: Fk,
+    rec: &rbitcoin_store::HeaderRecord,
+) -> Result<bitcoin::Work, Value> {
+    let is_live = || {
+        ctx.query
+            .store()
+            .confirmed
+            .get(height)
+            .map(|slot| slot == Some(fk))
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))
+    };
+    if is_live()? {
+        let w = work_through_height(ctx, height);
+        if is_live()? {
+            return Ok(w);
+        }
+    }
+    if let Some(loc) = off_chain_header(ctx, &rec.hash)? {
+        return Ok(loc.work);
+    }
+    Ok(work_through_height(ctx, height))
+}
+
+/// 32-byte BE chainwork hex (regtest = 2 per block). Empty store → 64 zeros.
+pub fn chainwork_hex(ctx: &RpcContext, through: Option<Height>) -> String {
+    let Some(tip) = through.or_else(|| ctx.query.tip_height()) else {
+        return "00".repeat(32);
+    };
+    rbitcoin_primitives::hex_encode(work_through_height(ctx, tip).to_be_bytes())
 }
 
 #[doc(hidden)]
@@ -932,11 +1023,15 @@ pub fn getblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
 }
 
 #[cfg(debug_assertions)]
-type GetblockHook = Box<dyn FnOnce(&RpcContext)>;
+type ChainHook = Box<dyn FnOnce(&RpcContext)>;
 
 #[cfg(debug_assertions)]
 thread_local! {
-    static BEFORE_GETBLOCK_FINISH: std::cell::RefCell<Option<GetblockHook>> =
+    static BEFORE_GETBLOCK_FINISH: std::cell::RefCell<Option<ChainHook>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_GETTXOUT_FK_LOOKUP: std::cell::RefCell<Option<ChainHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_UTXO_BATCH_CONTINUE: std::cell::RefCell<Option<ChainHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -946,6 +1041,36 @@ thread_local! {
 #[doc(hidden)]
 pub fn before_next_getblock_finish(f: impl FnOnce(&RpcContext) + 'static) {
     BEFORE_GETBLOCK_FINISH.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Run `f` once in the next `gettxout` on this thread right after resolving
+/// a confirmed transaction fk and before reading spentness or output fields.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_gettxout_fk_lookup(f: impl FnOnce(&RpcContext) + 'static) {
+    AFTER_GETTXOUT_FK_LOOKUP.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Run `f` once in the next multi-outpoint UTXO lookup on this thread before
+/// reading the second outpoint in the batch.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn before_next_utxo_batch_continue(f: impl FnOnce(&RpcContext) + 'static) {
+    BEFORE_UTXO_BATCH_CONTINUE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(debug_assertions)]
+fn fire_after_gettxout_fk_lookup(ctx: &RpcContext) {
+    if let Some(f) = AFTER_GETTXOUT_FK_LOOKUP.with(|h| h.borrow_mut().take()) {
+        f(ctx);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fire_before_utxo_batch_continue(ctx: &RpcContext) {
+    if let Some(f) = BEFORE_UTXO_BATCH_CONTINUE.with(|h| h.borrow_mut().take()) {
+        f(ctx);
+    }
 }
 
 /// A block `height_of_hash` placed on the active chain, and its header fk.
@@ -1271,99 +1396,229 @@ pub fn getblockfilter(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     }))
 }
 
+const UTXO_VIEW_SAMPLES: u32 = 8;
+
+/// Coin resolved against one pinned tip view (and optional mempool overlay).
+pub(crate) struct PinnedCoin {
+    /// `None` for an unconfirmed mempool output.
+    pub(crate) height: Option<u32>,
+    pub(crate) value: u64,
+    pub(crate) script: ScriptBuf,
+    pub(crate) coinbase: bool,
+}
+
+/// Outpoint results pinned to one tip view.
+pub(crate) struct PinnedUtxoBatch {
+    pub(crate) view: rbitcoin_query::ChainView,
+    pub(crate) coins: Vec<Option<PinnedCoin>>,
+}
+
+/// Failure from [`lookup_utxos_pinned`].
+pub(crate) enum UtxoLookupError {
+    Empty,
+    Busy(&'static str),
+    Rpc(Value),
+}
+
+enum ConfirmedCoin {
+    Unspent(PinnedCoin),
+    Unavailable,
+    NotInChain,
+}
+
+fn confirmed_coin_at_view(
+    ctx: &RpcContext,
+    view: &rbitcoin_query::ChainView,
+    txid: &[u8; 32],
+    vout: u32,
+) -> Result<ConfirmedCoin, Value> {
+    if *txid == genesis_coinbase_txid(ctx) {
+        return Ok(ConfirmedCoin::Unavailable);
+    }
+    let misc = |e: rbitcoin_query::QueryError| rpc_error(ERR_MISC, e.to_string());
+    let Some((fk, create_height)) = ctx
+        .query
+        .tx_fk_height_by_txid_at(txid, view.height.0)
+        .map_err(misc)?
+    else {
+        return Ok(ConfirmedCoin::NotInChain);
+    };
+    #[cfg(debug_assertions)]
+    fire_after_gettxout_fk_lookup(ctx);
+    if !ctx
+        .query
+        .store()
+        .is_confirmed_strong_at(fk, Some(view.height.0))
+        .map_err(misc)?
+    {
+        return Ok(ConfirmedCoin::NotInChain);
+    }
+    let Some((_, out)) = ctx
+        .query
+        .tx_outputs_at_fk(fk, &[vout])
+        .map_err(misc)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(ConfirmedCoin::Unavailable);
+    };
+    if ctx
+        .query
+        .is_outpoint_spent_at_fk(fk, vout, Some(view.height.0))
+        .map_err(misc)?
+    {
+        return Ok(ConfirmedCoin::Unavailable);
+    }
+    if rbitcoin_consensus::policy::is_unspendable(&out.script) {
+        return Ok(ConfirmedCoin::Unavailable);
+    }
+    let coinbase = ctx
+        .query
+        .is_coinbase_create(fk, create_height)
+        .map_err(misc)?;
+    Ok(ConfirmedCoin::Unspent(PinnedCoin {
+        height: Some(create_height),
+        value: out.value,
+        script: ScriptBuf::from_bytes(out.script),
+        coinbase,
+    }))
+}
+
+fn apply_mempool_overlay(
+    ctx: &RpcContext,
+    outpoints: &[([u8; 32], u32)],
+    confirmed: Vec<ConfirmedCoin>,
+    include_mempool: bool,
+) -> Vec<Option<PinnedCoin>> {
+    let Some(mp) = include_mempool.then_some(ctx.mempool.as_deref()).flatten() else {
+        return confirmed
+            .into_iter()
+            .map(|slot| match slot {
+                ConfirmedCoin::Unspent(coin) => Some(coin),
+                ConfirmedCoin::Unavailable | ConfirmedCoin::NotInChain => None,
+            })
+            .collect();
+    };
+    let ops: Vec<bitcoin::OutPoint> = outpoints
+        .iter()
+        .map(|&(txid, vout)| bitcoin::OutPoint {
+            txid: Txid::from_byte_array(txid),
+            vout,
+        })
+        .collect();
+    confirmed
+        .into_iter()
+        .zip(mp.outpoint_overlays(&ops))
+        .map(|(slot, overlay)| match (slot, overlay) {
+            (ConfirmedCoin::Unavailable, _) | (_, rbitcoin_net::MempoolOutpoint::Spent) => None,
+            (ConfirmedCoin::Unspent(coin), rbitcoin_net::MempoolOutpoint::Unspent(_)) => Some(coin),
+            (ConfirmedCoin::NotInChain, rbitcoin_net::MempoolOutpoint::Unspent(mempool_out)) => {
+                mempool_out.map(|out| PinnedCoin {
+                    height: None,
+                    value: out.value.to_sat(),
+                    script: out.script_pubkey,
+                    coinbase: false,
+                })
+            }
+        })
+        .collect()
+}
+
+fn retry_utxo_sample(attempt: u32, msg: &'static str, last_error: &mut &'static str) {
+    *last_error = msg;
+    if attempt + 1 < UTXO_VIEW_SAMPLES {
+        std::thread::sleep(std::time::Duration::from_millis((1u64 << attempt).min(16)));
+    }
+}
+
+fn read_utxos_at_view(
+    ctx: &RpcContext,
+    view: &rbitcoin_query::ChainView,
+    outpoints: &[([u8; 32], u32)],
+    include_mempool: bool,
+) -> Result<Vec<Option<PinnedCoin>>, Value> {
+    let mut confirmed = Vec::with_capacity(outpoints.len());
+    for &(txid, vout) in outpoints {
+        #[cfg(debug_assertions)]
+        if confirmed.len() == 1 {
+            fire_before_utxo_batch_continue(ctx);
+        }
+        confirmed.push(confirmed_coin_at_view(ctx, view, &txid, vout)?);
+    }
+    Ok(apply_mempool_overlay(
+        ctx,
+        outpoints,
+        confirmed,
+        include_mempool,
+    ))
+}
+
+/// Resolve `outpoints` against one consistent tip view and mempool settlement generation.
+pub(crate) fn lookup_utxos_pinned(
+    ctx: &RpcContext,
+    outpoints: &[([u8; 32], u32)],
+    include_mempool: bool,
+) -> Result<PinnedUtxoBatch, UtxoLookupError> {
+    let misc =
+        |e: rbitcoin_query::QueryError| UtxoLookupError::Rpc(rpc_error(ERR_MISC, e.to_string()));
+    let mut last_error = "chain view moved";
+    for attempt in 0..UTXO_VIEW_SAMPLES {
+        let settle0 = rbitcoin_net::pool_settle(ctx.mempool.as_deref());
+        if rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_err() {
+            return Err(UtxoLookupError::Busy("chain view moved"));
+        }
+        let view = match ctx.query.sample_utxo_view().map_err(misc)? {
+            rbitcoin_query::UtxoViewSample::Empty => return Err(UtxoLookupError::Empty),
+            rbitcoin_query::UtxoViewSample::Ready(view) => view,
+            rbitcoin_query::UtxoViewSample::Busy => {
+                retry_utxo_sample(attempt, "chain view moved", &mut last_error);
+                continue;
+            }
+            rbitcoin_query::UtxoViewSample::AnnotationsPending => {
+                retry_utxo_sample(attempt, "spend annotations pending", &mut last_error);
+                continue;
+            }
+        };
+        let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
+            .map_err(UtxoLookupError::Rpc)?;
+        if view.still_current(&ctx.query).map_err(misc)?
+            && rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_ok()
+        {
+            return Ok(PinnedUtxoBatch {
+                view: view.chain,
+                coins,
+            });
+        }
+        last_error = "chain view moved";
+    }
+    Err(UtxoLookupError::Busy(last_error))
+}
+
 pub fn gettxout(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["txid", "n", "include_mempool"])?;
     let hex = params.req_str(0, "txid")?;
     let n: u32 = params.req_core_int(1, "n")?;
     let include_mempool = params.opt_bool(2, "include_mempool")?.unwrap_or(true);
     let want = parse_hash32_display(hex)?;
-    if want == genesis_coinbase_txid(ctx) {
-        return Ok(Value::Null);
-    }
-    let connected = ctx
-        .query
-        .tx_fk_by_txid_tip(&want)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-
-    if include_mempool && connected.is_none() {
-        if let Some(mp) = ctx.mempool.as_ref() {
-            let tid = Txid::from_byte_array(want);
-            if let Some(tx) = mp.get_tx(&tid) {
-                // Another mempool tx spending this output takes it out of the
-                // coins view, as the confirmed path does below.
-                if mp.spends_outpoint(&bitcoin::OutPoint { txid: tid, vout: n }) {
-                    return Ok(Value::Null);
-                }
-                if let Some(out) = tx.output.get(n as usize) {
-                    return Ok(json!({
-                        "bestblock": getbestblockhash(ctx)?,
-                        "confirmations": 0,
-                        "value": sat_btc_json(out.value.to_sat() as i64),
-                        "scriptPubKey": script_pubkey_json(&out.script_pubkey, rpc_btc_network(ctx.network)),
-                        "coinbase": false,
-                    }));
-                }
-            }
-        }
-    }
-
-    let Some(fk) = connected else {
+    let mut batch = match lookup_utxos_pinned(ctx, &[(want, n)], include_mempool) {
+        Ok(batch) => batch,
+        Err(UtxoLookupError::Empty) => return Ok(Value::Null),
+        Err(UtxoLookupError::Busy(msg)) => return Err(rpc_error(ERR_MISC, msg)),
+        Err(UtxoLookupError::Rpc(err)) => return Err(err),
+    };
+    let Some(coin) = batch.coins.pop().flatten() else {
         return Ok(Value::Null);
     };
-    let rec = ctx
-        .query
-        .get_tx(fk)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-    // A vout past `output_count` is absent; the output read below would fail.
-    if n >= rec.output_count {
-        return Ok(Value::Null);
-    }
-    if ctx
-        .query
-        .is_outpoint_spent(&want, n)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-    {
-        return Ok(Value::Null);
-    }
-    if include_mempool {
-        if let Some(mp) = ctx.mempool.as_ref() {
-            let op = bitcoin::OutPoint {
-                txid: Txid::from_byte_array(want),
-                vout: n,
-            };
-            if mp.spends_outpoint(&op) {
-                return Ok(Value::Null);
-            }
-        }
-    }
-    let out = ctx
-        .query
-        .tx_output_at_fk(fk, n)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-    // Core never adds an unspendable output to the coins view.
-    if rbitcoin_consensus::policy::is_unspendable(&out.script) {
-        return Ok(Value::Null);
-    }
-    let height = ctx
-        .query
-        .store()
-        .tx_height_get(fk)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .unwrap_or(0);
-    let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
-    let confs = tip.saturating_sub(height).saturating_add(1);
-    let coinbase = rec.input_count == 1
-        && ctx
-            .query
-            .tx_input_at_fk(fk, &rec, 0)
-            .map(|inp| inp.is_coinbase())
-            .unwrap_or(false);
+    let confs = match coin.height {
+        Some(height) => batch.view.height.0.saturating_sub(height).saturating_add(1),
+        None => 0,
+    };
     Ok(json!({
-        "bestblock": getbestblockhash(ctx)?,
+        "bestblock": hash_hex_display(&batch.view.hash),
         "confirmations": confs,
-        "value": sat_btc_json(out.value as i64),
-        "scriptPubKey": script_pubkey_json(&ScriptBuf::from_bytes(out.script), rpc_btc_network(ctx.network)),
-        "coinbase": coinbase,
+        "value": sat_btc_json(coin.value as i64),
+        "scriptPubKey": script_pubkey_json(&coin.script, rpc_btc_network(ctx.network)),
+        "coinbase": coin.coinbase,
     }))
 }
 

@@ -3240,6 +3240,7 @@ async fn earlier_block_does_not_replace_best_known() {
         Some(peer.as_ref()),
         &[Inventory::Block(unknown)],
     )
+    .await
     .unwrap();
     assert_eq!(
         peer.best_known(),
@@ -3257,6 +3258,7 @@ async fn earlier_block_does_not_replace_best_known() {
         Some(peer.as_ref()),
         &[Inventory::WitnessBlock(early.block_hash())],
     )
+    .await
     .unwrap();
     assert_eq!(
         peer.best_known(),
@@ -3401,6 +3403,7 @@ async fn equal_work_fork_keeps_its_work_after_pending_drop() {
         Some(peer.as_ref()),
         &[Inventory::Block(early.block_hash())],
     )
+    .await
     .unwrap();
     assert_eq!(
         peer.best_known(),
@@ -4039,17 +4042,19 @@ fn regtest_headers_after(parent: &bitcoin::block::Header, n: u32) -> Vec<bitcoin
 /// Duplicates of one tip, every hash on a chain, a disjoint chain, forks off
 /// a shared prefix, a re-sent chain, a body we already have, and a compact
 /// block under `-minimumchainwork` each cost items plus parked headers. A
-/// header that does not connect reads nothing from the header store.
+/// compact block for a body we already have costs none of them. A header that
+/// does not connect reads nothing from the header store.
 #[tokio::test]
 async fn parked_headers_are_walked_once_per_message() {
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-once");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
     let have = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = live_peer(&peers, 18621, 61, true);
-    let (out_tx, _rx) = peer_out_channel();
+    let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     let trunk = regtest_header_chain(BlockHash::from_byte_array([0xab; 32]), 150);
     let other = regtest_header_chain(BlockHash::from_byte_array([0xcd; 32]), 50);
@@ -4091,7 +4096,9 @@ async fn parked_headers_are_walked_once_per_message() {
         items.push(Inventory::WitnessBlock(h.block_hash()));
     }
     let _ = hub.take_path_work_steps();
-    on_inv(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &items).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &items)
+        .await
+        .unwrap();
     let steps = hub.take_path_work_steps();
     assert!(
         steps <= 3 * (items.len() as u64 + parked),
@@ -4119,7 +4126,7 @@ async fn parked_headers_are_walked_once_per_message() {
         &out_tx,
         &mut follow,
         Some(peer.as_ref()),
-        NetworkMessage::Block(have),
+        NetworkMessage::Block(have.clone()),
     )
     .await;
     let steps = hub.take_path_work_steps();
@@ -4128,9 +4135,53 @@ async fn parked_headers_are_walked_once_per_message() {
         "a body we have scores every parked leaf once: {steps} steps"
     );
 
-    hub.set_minimum_chain_work(Some([0x7f; 32]));
     follow.send_cmpct = true;
     follow.cmpct_version = 2;
+    let have_hash = have.block_hash();
+    let unknown = BlockHash::from_byte_array([0x77; 32]);
+    for hash in [have_hash, genesis, unknown] {
+        follow.requested_blocks.ask(&hub, hash);
+    }
+    let _ = take_msgs(&mut rx);
+    let stored = HeaderAndShortIds::from_block(&have, 1, 2, &[0]).unwrap();
+    let _ = hub.take_path_work_steps();
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::CmpctBlock(CmpctBlock {
+            compact_block: stored,
+        }),
+    )
+    .await;
+    let steps = hub.take_path_work_steps();
+    assert!(
+        steps <= 8,
+        "a compact block for a body we have scores no parked header: {steps} steps for {parked} parked"
+    );
+    assert_eq!(
+        follow.pending_headers.len() as u64,
+        parked,
+        "a body we have takes no parked slot"
+    );
+    assert!(
+        !follow.requested_blocks.contains(&have_hash)
+            && !follow.requested_blocks.contains(&genesis),
+        "an ask for a body we have is settled"
+    );
+    assert!(
+        follow.requested_blocks.contains(&unknown),
+        "with no parked header reaching our chain, other asks stay"
+    );
+    follow.requested_blocks.remove(&unknown);
+    assert_eq!(follow.ban_score, 0, "a compact block we have is not scored");
+    assert!(
+        take_msgs(&mut rx).is_empty(),
+        "a compact block we have asks for nothing"
+    );
+
+    hub.set_minimum_chain_work(Some([0x7f; 32]));
     let mut block = orphan_body(BlockHash::from_byte_array([0xef; 32]), 0);
     rbitcoin_consensus::grind_regtest_pow(&mut block.header);
     let hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap();
@@ -4151,6 +4202,483 @@ async fn parked_headers_are_walked_once_per_message() {
         "under the work floor a compact block scores each parked header once: {steps} steps"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A compact block for a stored body releases asks without walking the parked
+/// headers. Once a parked ask or the peer's best block reaches our chain, an
+/// ask marked as having an unknown parent goes, and so does one whose header
+/// is neither parked nor stored. A stored header another session announced
+/// keeps its ask.
+#[tokio::test]
+async fn stored_cmpctblock_releases_asks_without_the_parked_walk() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stored-cmpct-asks");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
+    hub.mine(2, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let have = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18631, 71, true);
+    let (out_tx, mut rx) = peer_out_channel();
+    let chain = regtest_headers_after(&tip, 3);
+    let [stored, parked] = [chain[0].block_hash(), chain[2].block_hash()];
+    let mut elsewhere = PeerFollowState::new();
+    push(
+        &hub,
+        &out_tx,
+        &mut elsewhere,
+        None,
+        NetworkMessage::Headers(chain[..2].to_vec()),
+    )
+    .await;
+    let mut follow = PeerFollowState::new();
+    follow.send_cmpct = true;
+    follow.cmpct_version = 2;
+    // Best known moves only along parked headers, so it needs a child of the
+    // tip that this session parked itself.
+    let mut near = regtest_headers_after(&tip, 1)[0];
+    near.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x40; 32]);
+    near.nonce = 0;
+    rbitcoin_consensus::grind_regtest_pow(&mut near);
+    let orphans = regtest_header_chain(BlockHash::from_byte_array([0xab; 32]), 3);
+    for headers in [chain[2..].to_vec(), vec![near], orphans.clone()] {
+        push(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            NetworkMessage::Headers(headers),
+        )
+        .await;
+    }
+    let orphan = orphans[2].block_hash();
+    assert_eq!(peer.best_known(), Some(near.block_hash()));
+    assert!(!follow.pending_headers.contains_key(&stored));
+    assert!(follow.pending_headers.contains_key(&parked));
+    assert!(follow.pending_headers.contains_key(&orphan));
+    let unknown = BlockHash::from_byte_array([0x77; 32]);
+    let announce = NetworkMessage::CmpctBlock(CmpctBlock {
+        compact_block: HeaderAndShortIds::from_block(&have, 1, 2, &[0]).unwrap(),
+    });
+    for (why, session, asks, kept) in [
+        (
+            "a parked ask reaches our chain",
+            None,
+            vec![stored, parked, orphan, unknown, genesis, have.block_hash()],
+            vec![stored, parked],
+        ),
+        (
+            "only the best block reaches our chain",
+            Some(peer.as_ref()),
+            vec![stored, orphan, unknown],
+            vec![stored],
+        ),
+    ] {
+        follow.requested_blocks = RequestedBlocks::default();
+        for hash in asks {
+            follow.requested_blocks.ask(&hub, hash);
+        }
+        let _ = take_msgs(&mut rx);
+        let _ = hub.take_path_work_steps();
+        push(&hub, &out_tx, &mut follow, session, announce.clone()).await;
+        let steps = hub.take_path_work_steps();
+        assert!(steps <= 8, "{why}: no parked walk, {steps} steps");
+        assert_eq!(
+            *follow.requested_blocks.hashes(),
+            kept.into_iter().collect::<HashSet<_>>(),
+            "{why}"
+        );
+        assert!(take_msgs(&mut rx).is_empty(), "{why}: nothing is sent");
+        assert_eq!(follow.ban_score, 0, "{why}: nothing is scored");
+    }
+
+    // Parked headers that reach nothing are no path, even beside an ask for a
+    // header stored elsewhere, and neither is a marked ask among them.
+    let mut cut_off = PeerFollowState::new();
+    cut_off.send_cmpct = true;
+    cut_off.cmpct_version = 2;
+    push(
+        &hub,
+        &out_tx,
+        &mut cut_off,
+        None,
+        NetworkMessage::Headers(orphans.clone()),
+    )
+    .await;
+    cut_off.requested_blocks = RequestedBlocks::default();
+    for hash in [stored, orphan, unknown] {
+        cut_off.requested_blocks.ask(&hub, hash);
+    }
+    push(&hub, &out_tx, &mut cut_off, None, announce.clone()).await;
+    assert_eq!(
+        *cut_off.requested_blocks.hashes(),
+        HashSet::from([stored, orphan, unknown]),
+        "no parked header reaches our chain: every ask stays"
+    );
+
+    // A parked header whose block has since connected is no path to ask along.
+    let next = mine_child(&hub, 600, vec![]);
+    let mut late = PeerFollowState::new();
+    late.send_cmpct = true;
+    late.cmpct_version = 2;
+    push(
+        &hub,
+        &out_tx,
+        &mut late,
+        None,
+        NetworkMessage::Headers(vec![next.header]),
+    )
+    .await;
+    hub.accept_block(next.clone()).unwrap();
+    assert!(late.pending_headers.contains_key(&next.block_hash()));
+    late.requested_blocks = RequestedBlocks::default();
+    for hash in [next.block_hash(), unknown] {
+        late.requested_blocks.ask(&hub, hash);
+    }
+    push(&hub, &out_tx, &mut late, None, announce).await;
+    assert_eq!(
+        *late.requested_blocks.hashes(),
+        HashSet::from([unknown]),
+        "only the ask for the connected block goes"
+    );
+
+    // The announced block has the work of the peer's parked best block, so it
+    // becomes the best one. The parked one is still the path to ask along.
+    assert_eq!(peer.best_known(), Some(near.block_hash()));
+    // `accept_block` leaves the tip's work uncached, which compares as unknown.
+    hub.chain_work().unwrap();
+    follow.requested_blocks = RequestedBlocks::default();
+    for hash in [stored, orphan, unknown] {
+        follow.requested_blocks.ask(&hub, hash);
+    }
+    let equal_work = NetworkMessage::CmpctBlock(CmpctBlock {
+        compact_block: HeaderAndShortIds::from_block(&next, 1, 2, &[0]).unwrap(),
+    });
+    push(&hub, &out_tx, &mut follow, Some(peer.as_ref()), equal_work).await;
+    assert_eq!(peer.best_known(), Some(next.block_hash()));
+    assert_eq!(
+        *follow.requested_blocks.hashes(),
+        HashSet::from([stored]),
+        "the best block before this message reaches our chain"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tip child that spends the coinbase at `height`. The mempool does not
+/// have the spend, so a compact copy needs a `getblocktxn`.
+fn tip_child_spending(
+    hub: &rbitcoin_net::chain::ChainHub,
+    time_offset: u32,
+    height: u32,
+) -> bitcoin::Block {
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    let coinbase = hub
+        .query
+        .reconstruct_block_at_height(Height(height))
+        .unwrap()
+        .txdata[0]
+        .compute_txid();
+    let spend = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: coinbase,
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(49_9999_0000),
+            script_pubkey: op_true(),
+        }],
+    };
+    mine_child(hub, time_offset, vec![spend])
+}
+
+/// A body another session stores while the header job waits is not
+/// reconstructed: its transactions have left the mempool by then.
+#[tokio::test]
+async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
+    use std::future::Future as _;
+    let (_dir, hub) = open_tip_announce_hub("cmpct-stored-in-header-job");
+    // Only a shared hub runs the header job off the caller.
+    let hub = hub.into_arc();
+    let block = tip_child_spending(&hub, 600, 1);
+    let hash = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18632, 72, false);
+    let (out_tx, mut rx) = peer_out_channel();
+    let mut follow = hb_follow();
+    follow.requested_blocks.ask(&hub, hash);
+    let cmpct = CmpctBlock {
+        compact_block: HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap(),
+    };
+    let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+    let held = Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+        .acquire_many_owned(permits)
+        .await
+        .expect("hold every permit");
+    {
+        let mut handled = std::pin::pin!(on_cmpctblock(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            &cmpct,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(
+                handled.as_mut().poll(cx).is_pending(),
+                "the header job waits for a permit"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        hub.accept_received_block(block).unwrap();
+        drop(held);
+        handled.await.unwrap();
+    }
+    assert!(hub.has_block(&hash));
+    let msgs = take_msgs(&mut rx);
+    assert!(msgs.is_empty(), "a stored body asks for nothing: {msgs:?}");
+    assert!(
+        !follow.requested_blocks.contains(&hash),
+        "the ask is settled"
+    );
+    assert!(follow.pending_cmpct.is_empty());
+    assert!(!peer.has_failed_cmpct(&hash));
+}
+
+/// A partial whose block another peer's copy connected stays parked: the
+/// `blocktxn` we asked for may still come, and one with no partial is scored.
+/// When none comes, the partial expires without a `getdata`, and the ask goes
+/// with it. A hash left in flight would time the peer out of the download
+/// window.
+#[tokio::test]
+async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
+    let (_dir, hub) = open_tip_announce_hub("cmpct-partial-connected");
+    let hub = &hub;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    // A repeat of the compact block releases the ask on its own, so one
+    // expiry goes without it.
+    for (height, repeats, answers) in [(1, true, true), (2, false, false), (3, true, false)] {
+        let why = format!("repeats={repeats} answers={answers}");
+        let peer = live_peer(&peers, 18633 + height as u16, 73 + u64::from(height), false);
+        let block = tip_child_spending(hub, 600, height);
+        let hash = block.block_hash();
+        let (mut follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
+        assert!(
+            asks_blocktxn(&msgs),
+            "{why}: a missing tx is asked for: {msgs:?}"
+        );
+        assert!(follow.pending_cmpct.contains_key(&hash));
+        assert!(!peer.snapshot(peer.clock_now()).inflight.is_empty());
+        hub.accept_received_block(block.clone()).unwrap();
+        assert!(hub.is_connected(&hash));
+        if repeats {
+            let (after, msgs) = cmpct_from_peer(hub, &peer, follow, &block, false).await;
+            assert!(
+                msgs.is_empty(),
+                "{why}: a repeat asks for nothing: {msgs:?}"
+            );
+            follow = after;
+        }
+        let (out_tx, mut rx) = peer_out_channel();
+        if answers {
+            handle_peer_frame(
+                frame_for(NetworkMessage::BlockTxn(BlockTxn {
+                    transactions: BlockTransactions {
+                        block_hash: hash,
+                        transactions: vec![block.txdata[1].clone()],
+                    },
+                })),
+                hub,
+                &out_tx,
+                &mut follow,
+                Some(&peer),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                follow.ban_score, 0,
+                "the blocktxn we asked for is not scored"
+            );
+        } else {
+            let expired = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT;
+            maybe_expire_pending_cmpct(hub, &mut follow, Some(&peer), &out_tx, expired).unwrap();
+        }
+        let msgs = take_msgs(&mut rx);
+        assert!(
+            getdata_of(&msgs).is_empty() && !asks_blocktxn(&msgs),
+            "{why}: a body we have is not asked for: {msgs:?}"
+        );
+        assert!(
+            follow.pending_cmpct.is_empty(),
+            "{why}: the partial is gone"
+        );
+        assert!(
+            !follow.requested_blocks.contains(&hash),
+            "{why}: the ask is settled"
+        );
+        // The heartbeat's sync of the download window.
+        peer.sync_block_download(peer.clock_now(), |h| follow.block_in_flight(h));
+        assert!(
+            !peer.block_download_owns(&hash),
+            "{why}: the download window lets go"
+        );
+        let inflight = peer.snapshot(peer.clock_now()).inflight;
+        assert!(inflight.is_empty(), "{why}: in flight: {inflight:?}");
+    }
+}
+
+/// `getpeerinfo.inflight` lists a compact partial's height only while it
+/// waits for `blocktxn`. Every way the partial ends takes the height with it,
+/// a fallback full-block `getdata` included (#2259). A partial whose block
+/// connected elsewhere goes when the peer's next compact block needs
+/// `blocktxn`.
+#[tokio::test]
+async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    let (_dir, hub) = open_tip_announce_hub("cmpct-partial-inflight");
+    let hub = &hub;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let ends = [
+        "expires",
+        "block arrives",
+        "block already stored",
+        "complete cmpctblock",
+        "blocktxn does not fill",
+        "blocktxn fills an invalid block",
+        "blocktxn fills",
+        "next cmpctblock",
+    ];
+    let mut left = Vec::new();
+    // Each connected block spends the next mature coinbase.
+    let mut spend_height = 1;
+    for (n, end) in (0u16..).zip(ends) {
+        let peer = live_peer(&peers, 18650 + n, 90 + u64::from(n), false);
+        let block = if end == "blocktxn fills an invalid block" {
+            let spend = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([0x77; 32]),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: op_true(),
+                }],
+            };
+            mine_child(hub, 600, vec![spend])
+        } else {
+            tip_child_spending(hub, 600, spend_height)
+        };
+        let hash = block.block_hash();
+        let height = hub.tip_height().unwrap() + 1;
+        let (mut follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
+        assert!(asks_blocktxn(&msgs), "{end}: a missing tx is asked for");
+        assert_eq!(
+            peer.snapshot(peer.clock_now()).inflight,
+            vec![height],
+            "{end}: the partial is in flight"
+        );
+        let frame = match end {
+            "expires" => {
+                let (out_tx, mut rx) = peer_out_channel();
+                let expired = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT;
+                maybe_expire_pending_cmpct(hub, &mut follow, Some(&peer), &out_tx, expired)
+                    .unwrap();
+                assert_eq!(getdata_of(&take_msgs(&mut rx)), vec![(hash, false)]);
+                None
+            }
+            "block arrives" => Some(NetworkMessage::Block(block.clone())),
+            "block already stored" => {
+                hub.accept_received_block(block.clone()).unwrap();
+                Some(NetworkMessage::Block(block.clone()))
+            }
+            "complete cmpctblock" => Some(NetworkMessage::CmpctBlock(CmpctBlock {
+                compact_block: HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0, 1])
+                    .unwrap(),
+            })),
+            "next cmpctblock" => {
+                hub.accept_received_block(block.clone()).unwrap();
+                let next = tip_child_spending(hub, 600, spend_height + 1);
+                let (after, msgs) = cmpct_from_peer(hub, &peer, follow, &next, true).await;
+                follow = after;
+                assert!(asks_blocktxn(&msgs), "{end}: a missing tx is asked for");
+                assert_eq!(
+                    follow.pending_cmpct.keys().copied().collect::<Vec<_>>(),
+                    vec![next.block_hash()],
+                    "{end}: only the next block's partial waits"
+                );
+                assert_eq!(
+                    peer.snapshot(peer.clock_now()).inflight,
+                    vec![height + 1],
+                    "{end}: only the next block is in flight"
+                );
+                spend_height += 1;
+                Some(NetworkMessage::Block(next))
+            }
+            "blocktxn does not fill" => Some(NetworkMessage::BlockTxn(BlockTxn {
+                transactions: BlockTransactions {
+                    block_hash: hash,
+                    transactions: Vec::new(),
+                },
+            })),
+            _ => Some(NetworkMessage::BlockTxn(BlockTxn {
+                transactions: BlockTransactions {
+                    block_hash: hash,
+                    transactions: vec![block.txdata[1].clone()],
+                },
+            })),
+        };
+        if let Some(msg) = frame {
+            let (out_tx, mut rx) = peer_out_channel();
+            handle_peer_frame(frame_for(msg), hub, &out_tx, &mut follow, Some(&peer))
+                .await
+                .unwrap();
+            let asked = getdata_of(&take_msgs(&mut rx)).contains(&(hash, false));
+            // A short reply asks for the full body. A filled body that fails
+            // validation is invalid, and no one is asked for it again.
+            assert_eq!(asked, end == "blocktxn does not fill", "{end}: full getdata");
+            assert_eq!(
+                hub.is_block_invalid(&hash),
+                end == "blocktxn fills an invalid block",
+                "{end}: invalid"
+            );
+        }
+        assert!(
+            follow.pending_cmpct.is_empty(),
+            "{end}: the partial is gone"
+        );
+        let connects = matches!(
+            end,
+            "block arrives"
+                | "block already stored"
+                | "complete cmpctblock"
+                | "blocktxn fills"
+                | "next cmpctblock"
+        );
+        assert_eq!(hub.is_connected(&hash), connects, "{end}: connected");
+        if connects {
+            spend_height += 1;
+        }
+        let inflight = peer.snapshot(peer.clock_now()).inflight;
+        if !inflight.is_empty() {
+            left.push(format!("{end}: {inflight:?}"));
+        }
+    }
+    assert!(left.is_empty(), "heights left in flight: {left:?}");
 }
 
 /// A parked chain that later connects becomes best known through `inv`, and
@@ -4185,6 +4713,7 @@ async fn parked_chain_that_connects_becomes_best_known() {
         Some(peer.as_ref()),
         &[Inventory::Block(last)],
     )
+    .await
     .unwrap();
     assert!(
         peer.best_known().is_none(),
@@ -4204,7 +4733,9 @@ async fn parked_chain_that_connects_becomes_best_known() {
     items.extend(chain.iter().map(|h| Inventory::Block(h.block_hash())));
     items.push(Inventory::Block(low.block_hash()));
     let _ = hub.take_path_work_steps();
-    on_inv(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &items).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &items)
+        .await
+        .unwrap();
     let steps = hub.take_path_work_steps();
     assert_eq!(
         peer.best_known(),
@@ -4837,6 +5368,531 @@ async fn full_pending_map_eviction_walks_each_header_once() {
     assert!(
         follow.pending_headers.contains_key(&trunk_tip.block_hash()),
         "a heavier connected fork is not evicted for a lighter batch"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A full `MAX_INV_SIZE` block `inv` must keep header-store lookups bounded
+/// (deduplicated, short-circuited, capped, and zero when the peer cannot ask
+/// for headers or already has parked/connected blocks), while preserving
+/// normal header sync, IBD challenge, `best_known`, and `recently_from`.
+#[tokio::test]
+async fn block_inv_flood_bounds_header_store_lookups() {
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use std::future::Future;
+    use std::sync::atomic::Ordering;
+
+    let synth = |tag: u8, i: u32| -> BlockHash {
+        let mut b = [tag; 32];
+        b[..4].copy_from_slice(&i.to_le_bytes());
+        BlockHash::from_byte_array(b)
+    };
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-block-lookup-bound");
+    let hub = hub.into_arc();
+    let mut floor = [0u8; 32];
+    floor[30] = 0x10;
+    hub.set_minimum_chain_work(Some(floor));
+    hub.ensure_genesis().unwrap();
+    let mined = hub.mine(2, op_true(), vec![]).unwrap();
+    let met = hub.chain_work().unwrap().to_be_bytes();
+    hub.set_minimum_chain_work(Some(met));
+    let tip_hdr = hub.tip_header().unwrap();
+    hub.clock
+        .set_mock(i64::try_from(u64::from(tip_hdr.time) + hub.max_tip_age_secs() + 1).unwrap());
+    assert!(hub.in_ibd(), "stale tip starts in IBD");
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (out_tx, mut out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    // Beat 0 (IBD): a peer that already spent its pre-sync ask still sets the
+    // IBD header-inv challenge with one lookup, then stops probing while the
+    // challenge is pending.
+    let ibd_peer = live_peer(&peers, 18635, 75, true);
+    ibd_peer.inv_asked_headers.store(true, Ordering::Relaxed);
+    let ibd_flood: Vec<Inventory> = (0..MAX_INV_SIZE as u32)
+        .map(|i| Inventory::Block(synth(0x11, i)))
+        .collect();
+    let _ = hub.take_stored_header_lookups();
+    on_inv(&hub, &out_tx, &mut follow, Some(ibd_peer.as_ref()), &ibd_flood)
+        .await
+        .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert!(
+        hub.header_inv_challenge_pending(),
+        "unknown block inv during IBD raises header_inv_challenge"
+    );
+    assert_eq!(
+        lookups, 1,
+        "IBD unknown block inv flood must stop after raising challenge: {lookups} lookups"
+    );
+    assert!(
+        take_msgs(&mut out_rx).is_empty(),
+        "pre-sync peer with inv_asked_headers already set sends no getheaders"
+    );
+
+    let _ = hub.take_stored_header_lookups();
+    on_inv(&hub, &out_tx, &mut follow, Some(ibd_peer.as_ref()), &ibd_flood)
+        .await
+        .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, 0,
+        "repeated IBD flood while challenge is pending and peer cannot ask does zero lookups"
+    );
+
+    // Leave IBD for post-IBD beats.
+    hub.set_max_tip_age_secs(u64::MAX);
+    assert!(!hub.in_ibd());
+
+    // Beat A: 50,000 distinct unknown blocks from a headers-sync peer triggers
+    // one getheaders with one header-store lookup; a second flood while
+    // awaiting headers does zero lookups.
+    let sync_peer = live_peer(&peers, 18636, 76, true);
+    sync_peer.sync_started.store(true, Ordering::Relaxed);
+    let unknown_flood: Vec<Inventory> = (0..MAX_INV_SIZE as u32)
+        .map(|i| Inventory::WitnessBlock(synth(0x22, i)))
+        .collect();
+    let last_unknown = synth(0x22, (MAX_INV_SIZE - 1) as u32);
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(sync_peer.as_ref()),
+        &unknown_flood,
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, 1,
+        "50,000-item unknown block inv must short-circuit on the first unknown: {lookups} lookups"
+    );
+    let msgs = take_msgs(&mut out_rx);
+    assert_eq!(msgs.len(), 1, "exactly one getheaders per inv");
+    assert!(matches!(msgs[0], NetworkMessage::GetHeaders(_)));
+    assert!(sync_peer.is_awaiting_headers());
+    assert!(
+        sync_peer.take_block_from_peer(&last_unknown),
+        "newest announced block is recorded in recently_from"
+    );
+
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(sync_peer.as_ref()),
+        &unknown_flood,
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, 0,
+        "unknown block inv while getheaders is already in flight does zero lookups"
+    );
+    assert!(take_msgs(&mut out_rx).is_empty());
+
+    // Beat B: stored header-only blocks (in header.head, not connected, not in
+    // pending_headers) repeated to MAX_INV_SIZE cap header-store lookups.
+    let side = regtest_headers_after(&tip_hdr, 32);
+    hub.ensure_headers_batch(&side).unwrap();
+    let side_hashes: Vec<BlockHash> = side.iter().map(|h| h.block_hash()).collect();
+    for h in &side_hashes {
+        assert!(!hub.is_connected(h));
+    }
+    let header_only_flood: Vec<Inventory> = (0..MAX_INV_SIZE)
+        .map(|i| Inventory::Block(side_hashes[i % side_hashes.len()]))
+        .collect();
+    let _ = sync_peer.take_awaiting_headers();
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(sync_peer.as_ref()),
+        &header_only_flood,
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, MAX_INV_BLOCK_HEADER_PROBES as u64,
+        "stored header-only block inv flood must cap store probes: {lookups} lookups"
+    );
+    assert!(
+        take_msgs(&mut out_rx).is_empty(),
+        "already-stored header-only blocks need no getheaders"
+    );
+
+    // Beat C: stored header-only blocks followed by one new unknown tip block
+    // at the end (getblocks order) still triggers getheaders in one probe.
+    let mut tail_new: Vec<Inventory> = side_hashes.iter().copied().map(Inventory::Block).collect();
+    tail_new.push(Inventory::Block(synth(0x33, 1)));
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(sync_peer.as_ref()),
+        &tail_new,
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, 1,
+        "reverse probe checks the final unknown block first"
+    );
+    assert!(matches!(
+        take_msgs(&mut out_rx).as_slice(),
+        [NetworkMessage::GetHeaders(_)]
+    ));
+
+    // Beat D: parked unconnecting headers (in pending_headers and
+    // pending_no_base) repeated to MAX_INV_SIZE do zero header-store lookups.
+    let orphan_chain = regtest_header_chain(synth(0x44, 0), 20);
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(sync_peer.as_ref()),
+        NetworkMessage::Headers(orphan_chain.clone()),
+    )
+    .await;
+    let _ = take_msgs(&mut out_rx);
+    let _ = sync_peer.take_awaiting_headers();
+    let parked_flood: Vec<Inventory> = (0..MAX_INV_SIZE)
+        .map(|i| Inventory::Block(orphan_chain[i % orphan_chain.len()].block_hash()))
+        .collect();
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(sync_peer.as_ref()),
+        &parked_flood,
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, 0,
+        "parked pending_no_base headers must not hit header.head on inv"
+    );
+    assert!(take_msgs(&mut out_rx).is_empty());
+
+    // Beat E: pre-sync peers deduplicate on the final unknown block (Core
+    // best_block), and a peer whose inv_asked_headers is set does zero lookups.
+    let pre_a = live_peer(&peers, 18637, 77, true);
+    let pre_b = live_peer(&peers, 18638, 78, true);
+    let shared_tip = synth(0x55, 99);
+    let mut follow_a = PeerFollowState::new();
+    let mut follow_b = PeerFollowState::new();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_a,
+        Some(pre_a.as_ref()),
+        &[
+            Inventory::Block(synth(0x55, 1)),
+            Inventory::Block(shared_tip),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        take_msgs(&mut out_rx).as_slice(),
+        [NetworkMessage::GetHeaders(_)]
+    ));
+    let _ = hub.take_stored_header_lookups();
+    hub.query.fail_next_header_read_cancelled();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_b,
+        Some(pre_b.as_ref()),
+        &[
+            Inventory::Block(synth(0x55, 2)),
+            Inventory::Block(shared_tip),
+        ],
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(lookups, 1);
+    assert!(
+        hub.query.header_read_cancel.swap(false, Ordering::SeqCst),
+        "deduplicated pre-sync peer must not build headers_sync_locator"
+    );
+    assert!(
+        take_msgs(&mut out_rx).is_empty(),
+        "second pre-sync peer announcing the same final unknown block does not duplicate getheaders"
+    );
+    let _ = pre_a.take_awaiting_headers();
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_a,
+        Some(pre_a.as_ref()),
+        &unknown_flood,
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(
+        lookups, 0,
+        "post-IBD pre-sync peer that already asked for headers does zero lookups"
+    );
+
+    // Beat F: connected active-chain blocks still advance best_known with zero
+    // header-store lookups.
+    let conn_peer = live_peer(&peers, 18639, 79, true);
+    let mut follow_c = PeerFollowState::new();
+    let _ = hub.take_stored_header_lookups();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_c,
+        Some(conn_peer.as_ref()),
+        &[Inventory::Block(mined[0])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(hub.take_stored_header_lookups(), 0);
+    assert_eq!(
+        conn_peer.best_known(),
+        Some(mined[0]),
+        "non-tip connected block in inv advances best_known"
+    );
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_c,
+        Some(conn_peer.as_ref()),
+        &[Inventory::Block(mined[0]), Inventory::Block(mined[1])],
+    )
+    .await
+    .unwrap();
+    let lookups = hub.take_stored_header_lookups();
+    assert_eq!(lookups, 0);
+    assert_eq!(
+        conn_peer.best_known(),
+        Some(mined[1]),
+        "higher connected blocks in inv advance best_known"
+    );
+
+    // Beat G: sync inventory path refuses NetworkMessage::Inv.
+    assert!(
+        handle_peer_inventory_msg(
+            &NetworkMessage::Inv(vec![]),
+            &hub,
+            &out_tx,
+            &mut follow_c,
+            None,
+        )
+        .is_err(),
+        "inventory messages are not on the sync inventory path"
+    );
+
+    // Beat H: a mixed block + tx inv sends tx getdata before awaiting the
+    // header job permit, so header contention does not stall tx relay.
+    let mp = rbitcoin_net::tx_relay::MempoolHub::open(
+        dir.join("mp"),
+        std::sync::Arc::clone(&hub.query),
+    )
+    .unwrap();
+    mp.set_relay_enabled(true);
+    assert!(hub.attach_mempool(mp).is_ok());
+    let mixed_peer = live_peer(&peers, 18640, 80, false);
+    mixed_peer.set_wtxid_relay();
+    mixed_peer.sync_started.store(true, Ordering::Relaxed);
+    let mut follow_m = PeerFollowState::new();
+    let mixed_tx = Inventory::WTx(bitcoin::Wtxid::from_byte_array([0x66; 32]));
+    let mixed_items = [Inventory::Block(synth(0x66, 1)), mixed_tx];
+    let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+    let held = Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+        .acquire_many_owned(permits)
+        .await
+        .expect("hold every header permit");
+    {
+        let mut handled = std::pin::pin!(on_inv(
+            &hub,
+            &out_tx,
+            &mut follow_m,
+            Some(mixed_peer.as_ref()),
+            &mixed_items,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(
+                handled.as_mut().poll(cx).is_pending(),
+                "mixed inv block lookup waits for a header permit"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            take_msgs(&mut out_rx),
+            vec![NetworkMessage::GetData(vec![mixed_tx])],
+            "tx getdata must be queued before waiting on the header job"
+        );
+        drop(held);
+        handled.await.unwrap();
+    }
+    assert!(matches!(
+        take_msgs(&mut out_rx).as_slice(),
+        [NetworkMessage::GetHeaders(_)]
+    ));
+
+    // Beat I: a pre-sync inv claim whose outbound writer is closed releases
+    // last_inv_headers_sync without leaving awaiting_headers set so another
+    // peer announcing that hash can still ask.
+    let (closed_tx, closed_rx) = peer_out_channel();
+    drop(closed_rx);
+    let pre_closed = live_peer(&peers, 18641, 81, true);
+    let pre_retry = live_peer(&peers, 18642, 82, true);
+    let retry_tip = synth(0x77, 1);
+    let mut follow_closed = PeerFollowState::new();
+    let mut follow_retry = PeerFollowState::new();
+    on_inv(
+        &hub,
+        &closed_tx,
+        &mut follow_closed,
+        Some(pre_closed.as_ref()),
+        &[Inventory::Block(retry_tip)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !pre_closed.inv_asked_headers.load(Ordering::Relaxed),
+        "closed writer must release pre-sync inv_asked_headers mark"
+    );
+    assert!(
+        !pre_closed.is_awaiting_headers(),
+        "failed getheaders send must not leave awaiting_headers set"
+    );
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_retry,
+        Some(pre_retry.as_ref()),
+        &[Inventory::Block(retry_tip)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            take_msgs(&mut out_rx).as_slice(),
+            [NetworkMessage::GetHeaders(_)]
+        ),
+        "second pre-sync peer must still get getheaders after first peer failed to queue it"
+    );
+
+    // Beat J: rolling over a full recently_from set retains every hash from a
+    // short inv batch, including hashes already present before rollover.
+    let roll_peer = live_peer(&peers, 18648, 88, true);
+    let mut follow_roll = PeerFollowState::new();
+    let keep_b = synth(0x99, 0);
+    let new_a = synth(0x99, 999);
+    let fill: Vec<Inventory> = (0..256u32).map(|i| Inventory::Block(synth(0x99, i))).collect();
+    roll_peer.inv_asked_headers.store(true, Ordering::Relaxed);
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_roll,
+        Some(roll_peer.as_ref()),
+        &fill,
+    )
+    .await
+    .unwrap();
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow_roll,
+        Some(roll_peer.as_ref()),
+        &[Inventory::Block(keep_b), Inventory::Block(new_a)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        roll_peer.take_block_from_peer(&new_a),
+        "new hash in rollover batch is retained"
+    );
+    assert!(
+        roll_peer.take_block_from_peer(&keep_b),
+        "existing hash in rollover batch must not be cleared during rollover"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Under `-minimumchainwork`, a parked `pending_no_base` chain whose root is
+/// stored in `header.head` (not yet connected on the best chain) must still
+/// pass `headers_below_floor` once a follow-up batch supplies that root and
+/// reaches the floor.
+#[tokio::test]
+async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-stored-root");
+    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE).into_arc();
+    hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
+    let chain = regtest_header_chain(genesis, 4);
+    let base = hub.chain_work().unwrap();
+    let floor = rbitcoin_net::most_work::sum_work(
+        std::iter::once(base).chain(chain.iter().map(|h| h.work())),
+    )
+    .unwrap()
+    .to_be_bytes();
+    hub.set_minimum_chain_work(Some(floor));
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18643, 83, false);
+    let (out_tx, mut out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    // Park chain[1..=2] before chain[0] is known so both get pending_no_base
+    // marks pointing at chain[0].
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![chain[1], chain[2]]),
+    )
+    .await;
+    let _ = take_msgs(&mut out_rx);
+    assert_eq!(follow.no_base_counts(), (2, 1, 2));
+
+    // Store chain[0] in header.head without connecting it to the best chain.
+    hub.ensure_headers_batch(&chain[..1]).unwrap();
+    let root_hash = chain[0].block_hash();
+    assert!(hub.knows_header(&root_hash));
+    assert!(!hub.is_connected(&root_hash));
+
+    // A batch supplying chain[0] and extending to chain[3] meets the floor.
+    // pending_path_work_stopping must see the stored root as known via
+    // knows_header rather than killing the walk because !is_connected.
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![chain[0], chain[3]]),
+    )
+    .await;
+    let tip_hash = chain[3].block_hash();
+    assert!(
+        hub.knows_header(&tip_hash),
+        "headers batch meeting floor through stored non-connected root must not be dropped"
+    );
+    assert_eq!(
+        peer.best_known(),
+        Some(tip_hash),
+        "best_known must advance when batch crosses minimum chain work"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

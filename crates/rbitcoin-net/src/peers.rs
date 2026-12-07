@@ -13,7 +13,9 @@ use bitcoin::{BlockHash, Txid, Wtxid};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -1233,12 +1235,21 @@ impl LivePeer {
         )
     }
 
+    pub(crate) const RECENTLY_FROM_CAP: usize = 256;
+
     pub fn note_block_from_peer(&self, hash: BlockHash) {
+        self.note_blocks_from_peer(std::slice::from_ref(&hash));
+    }
+
+    /// Record `hashes` (newest first), keeping at most the newest [`Self::RECENTLY_FROM_CAP`].
+    pub(crate) fn note_blocks_from_peer(&self, hashes: &[BlockHash]) {
+        let tail = &hashes[..hashes.len().min(Self::RECENTLY_FROM_CAP)];
         let mut g = self.recently_from.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= 256 {
+        let new_count = tail.iter().filter(|&&h| !g.contains(&h)).count();
+        if g.len().saturating_add(new_count) > Self::RECENTLY_FROM_CAP {
             g.clear();
         }
-        g.insert(hash);
+        g.extend(tail.iter().copied());
     }
 
     pub fn take_block_from_peer(&self, hash: &BlockHash) -> bool {
@@ -1246,6 +1257,10 @@ impl LivePeer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(hash)
+    }
+
+    pub(crate) fn has_asked_headers_for_inv(&self) -> bool {
+        self.inv_asked_headers.load(Ordering::Relaxed)
     }
 
     pub fn try_ask_headers_for_inv(&self) -> bool {
@@ -2175,6 +2190,19 @@ pub fn ip_skips_discourage(ip: IpAddr) -> bool {
     }
 }
 
+#[doc(hidden)]
+pub enum InvHeadersGrant {
+    Denied,
+    SyncPeer,
+    PreSyncClaim(u64),
+}
+
+#[derive(Default)]
+struct InvHeadersSyncState {
+    last: Option<(BlockHash, u64)>,
+    next_id: u64,
+}
+
 #[allow(clippy::type_complexity)] // session table: live peers, manual hosts, dials
 /// Thread-safe session table + addnode remembered addrs.
 pub struct PeerHub {
@@ -2233,9 +2261,12 @@ pub struct PeerHub {
     /// Count of sessions currently in headers-sync.
     pub headers_sync_peers: AtomicU64,
     /// Last inv hash that started headers sync with a not-yet-sync peer.
-    pub last_inv_headers_sync: Mutex<Option<BlockHash>>,
+    last_inv_headers_sync: Mutex<InvHeadersSyncState>,
     /// Trusted inbound — do not disconnect a stalling headers-sync peer.
     pub noban: AtomicBool,
+    /// Test handshake window. Zero keeps the peer-DoS defaults.
+    handshake_max_msgs: AtomicU32,
+    handshake_max_bytes: AtomicU64,
     /// Accept txs even when the node is blocks-only.
     pub relay_perm: AtomicBool,
     /// No outbound `feefilter` (relay all).
@@ -2521,8 +2552,10 @@ impl PeerHub {
             pass_rotated: AtomicU64::new(0),
             pass_no_spare: AtomicU64::new(0),
             headers_sync_peers: AtomicU64::new(0),
-            last_inv_headers_sync: Mutex::new(None),
+            last_inv_headers_sync: Mutex::new(InvHeadersSyncState::default()),
             noban: AtomicBool::new(false),
+            handshake_max_msgs: AtomicU32::new(0),
+            handshake_max_bytes: AtomicU64::new(0),
             relay_perm: AtomicBool::new(false),
             forcerelay_perm: AtomicBool::new(false),
             cmpct_fills: Mutex::new(HashMap::new()),
@@ -3321,6 +3354,21 @@ impl PeerHub {
         self.noban.store(v, Ordering::Relaxed);
     }
 
+    /// Tighten the VERSION/VERACK rate window for handshakes on this hub.
+    /// Zero on either side keeps that production default.
+    #[doc(hidden)]
+    pub fn set_handshake_limits(&self, max_msgs: u32, max_bytes: u64) {
+        self.handshake_max_msgs.store(max_msgs, Ordering::Relaxed);
+        self.handshake_max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn handshake_limits(&self) -> (u32, u64) {
+        (
+            self.handshake_max_msgs.load(Ordering::Relaxed),
+            self.handshake_max_bytes.load(Ordering::Relaxed),
+        )
+    }
+
     /// Bypass low-work header anti-DoS.
     pub fn is_noban(&self) -> bool {
         self.noban.load(Ordering::Relaxed)
@@ -3388,22 +3436,44 @@ impl PeerHub {
 
     /// Core inv-triggered extra headers-sync peer (at most one new peer per block).
     pub fn should_getheaders_for_inv(&self, peer: &LivePeer, hash: BlockHash) -> bool {
+        !matches!(
+            self.grant_inv_headers_sync(peer, hash),
+            InvHeadersGrant::Denied
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn grant_inv_headers_sync(&self, peer: &LivePeer, hash: BlockHash) -> InvHeadersGrant {
         if peer.sync_started.load(Ordering::Relaxed) {
-            return true;
+            return InvHeadersGrant::SyncPeer;
         }
         if peer.inv_asked_headers.load(Ordering::Relaxed) {
-            return false;
+            return InvHeadersGrant::Denied;
         }
-        let mut last = self
+        let mut state = self
             .last_inv_headers_sync
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *last == Some(hash) {
-            return false;
+        if state.last.is_some_and(|(h, _)| h == hash) {
+            return InvHeadersGrant::Denied;
         }
-        *last = Some(hash);
+        state.next_id = state.next_id.wrapping_add(1);
+        let claim_id = state.next_id;
+        state.last = Some((hash, claim_id));
         peer.inv_asked_headers.store(true, Ordering::Relaxed);
-        true
+        InvHeadersGrant::PreSyncClaim(claim_id)
+    }
+
+    #[doc(hidden)]
+    pub fn release_inv_headers_sync(&self, peer: &LivePeer, hash: BlockHash, claim_id: u64) {
+        let mut state = self
+            .last_inv_headers_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.last == Some((hash, claim_id)) {
+            state.last = None;
+        }
+        peer.inv_asked_headers.store(false, Ordering::Relaxed);
     }
 
     /// End `peer`'s headers sync and release its slot. Only the caller that

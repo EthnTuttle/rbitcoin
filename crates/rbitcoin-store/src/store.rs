@@ -1350,16 +1350,26 @@ impl Store {
         &self,
         txid: &[u8; 32],
     ) -> Result<Option<(Fk, u32)>, StoreError> {
+        self.get_fk_by_txid_tip_height_at(txid, None)
+    }
+
+    /// Like [`Self::get_fk_by_txid_tip_height`], ignoring fence entries above
+    /// `max_height` so a duplicate extending the fence before tip publication
+    /// cannot hide an older live instance.
+    pub fn get_fk_by_txid_tip_height_at(
+        &self,
+        txid: &[u8; 32],
+        max_height: Option<u32>,
+    ) -> Result<Option<(Fk, u32)>, StoreError> {
         #[cfg(debug_assertions)]
         self.tip_txid_lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let connected = |matches: &[Fk], next| {
             let fence = self.fence();
-            matches
-                .iter()
-                .copied()
-                .chain(next)
-                .find_map(|fk| Some((fk, fence.height_of(fk)?)))
+            matches.iter().copied().chain(next).find_map(|fk| {
+                let h = fence.height_of(fk)?;
+                max_height.is_none_or(|max| h <= max).then_some((fk, h))
+            })
         };
         let mut unconnected = Vec::new();
         let mixed = self.txs.secret.mix_txid(txid);
@@ -2252,6 +2262,13 @@ impl Store {
             },
             durable,
         )
+    }
+
+    /// Disconnects since process start. A confirmed read samples this with
+    /// the tip; a disconnect-and-restore of the same block still changes it.
+    pub fn spend_reorg_generation(&self) -> u64 {
+        self.spend_reorg_gen
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// `Some` even generation, or `None` while [`Self::hold_utxo_view`] is held.

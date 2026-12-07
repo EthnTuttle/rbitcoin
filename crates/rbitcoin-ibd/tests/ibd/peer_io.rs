@@ -526,6 +526,48 @@ async fn one_solicited_headers_reply_stays_off_the_session_window() {
     assert!(body_rx.try_recv().is_err(), "the overflow stays connected");
 }
 
+/// An unsolicited empty `headers` frame is charged to the session window and
+/// dropped after decode so it cannot race ahead of a later `getheaders` ask
+/// across the async decode pool. A solicited empty reply still reaches `ctrl`.
+#[tokio::test]
+async fn unsolicited_empty_headers_is_dropped_at_reader_before_later_ask() {
+    use rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC;
+
+    let (mut ctx, _out, _body_rx, mut ctrl_rx) = test_ctx(1);
+    ctx.rate = PeerRateLimiter::new(4, DEFAULT_MAX_BYTES_PER_SEC);
+    assert!(!ctx.handle(Ok(headers_frame(&[]))));
+    assert_eq!(ctx.rate.cur_msgs, 1, "unsolicited empty frame is charged");
+
+    // A later ask arrives while the unsolicited empty frame may still decode,
+    // followed by a solicited non-empty reply. Only the solicited reply may
+    // arrive on `ctrl`, never the earlier unsolicited empty frame.
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited reply reaches ctrl")
+        .expect("ctrl open");
+    match ev {
+        PeerEvent::Headers { headers, .. } => assert_eq!(
+            headers.len(),
+            1,
+            "the earlier unsolicited empty frame must not reach ctrl"
+        ),
+        _ => panic!("expected solicited headers event"),
+    }
+
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited empty reply reaches ctrl")
+        .expect("ctrl open");
+    match ev {
+        PeerEvent::Headers { headers, .. } => assert!(headers.is_empty()),
+        _ => panic!("expected solicited empty headers event"),
+    }
+}
+
 /// A `notfound` is not a headers reply: it neither spends the ask nor skips
 /// the window.
 #[tokio::test]
@@ -908,10 +950,10 @@ fn short_block_frames_score_like_other_frames() {
 fn light_permit_exhaustion_scores_like_other_frames() {
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(0);
     let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(!ctx.handle(Ok(frame)));
     assert!(body_rx.try_recv().is_err());
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(ctx.handle(Ok(frame)));
     match recv_body(&mut body_rx) {
         PeerEvent::Dead { reason, .. } => assert_eq!(reason, "peer misbehavior threshold"),
@@ -1503,6 +1545,26 @@ fn a_permitted_light_frame_over_budget_is_not_decoded() {
             Ok(_) => panic!("expected a threshold disconnect"),
             Err(_) => panic!("expected a threshold disconnect"),
         }
+    });
+}
+
+/// A redundant `version` frame after IBD handshake is charged to the rate
+/// window and ignored without decoding or disconnecting the live peer.
+#[test]
+fn redundant_oversize_version_is_ignored_without_disconnecting() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        let mut payload = vec![0u8; 80];
+        payload.push(0xfd);
+        payload.extend_from_slice(&257u16.to_le_bytes());
+        payload.resize(payload.len() + 257 + 5, b'a');
+        let n = payload.len() as u64;
+        assert!(!ctx.dispatch_frame(framed(*b"version\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, 0);
+        assert!(body_rx.try_recv().is_err());
     });
 }
 
