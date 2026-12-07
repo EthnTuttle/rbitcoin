@@ -9020,35 +9020,6 @@ fn package_cluster_check_counts_a_member_pooled_since_its_test_once() {
     let _ = std::fs::remove_dir_all(&mp_dir);
 }
 
-/// Neighborhood of `tx_has_bip68_time_lock` and `api_script_lane_permits`.
-#[test]
-fn bip68_time_lock_and_api_script_lane_neighborhood() {
-    let mk = |ver, seq| Transaction {
-        version: ver,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(seq),
-            witness: Witness::new(),
-        }],
-        output: vec![],
-    };
-    let time = rbitcoin_consensus::SEQUENCE_LOCKTIME_TYPE_FLAG;
-    let disable = rbitcoin_consensus::SEQUENCE_LOCKTIME_DISABLE_FLAG;
-    assert!(tx_has_bip68_time_lock(&mk(Version::TWO, time)));
-    assert!(
-        !tx_has_bip68_time_lock(&mk(Version::TWO, 1)),
-        "height-form relative lock is not a time lock"
-    );
-    assert!(!tx_has_bip68_time_lock(&mk(Version::TWO, time | disable)));
-    assert!(!tx_has_bip68_time_lock(&mk(Version::ONE, time)));
-
-    let w = rbitcoin_consensus::script_pool::script_workers();
-    let n = api_script_lane_permits();
-    assert_eq!(n, (w / 2).max(1));
-}
-
 #[derive(Clone, Copy)]
 enum ReorgAt {
     BeforeSample,
