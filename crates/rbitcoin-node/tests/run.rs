@@ -3361,6 +3361,7 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
         cfg.listen.esplora = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
         cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
         cfg.shindex = shindex;
+        cfg.metrics = shindex;
         cfg.minimum_chain_work = Some(floor);
 
         let task = tokio::spawn(run_p2p(cfg));
@@ -3392,22 +3393,22 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
         )
         .await;
         if shindex {
+            // This line reports scripthash lag on the health metrics, not
+            // in getindexinfo. Lag 0 at height 2 means the index has the
+            // blocks the later history check will count.
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                let idx = rpc_post(
-                    rpc,
-                    &token,
-                    r#"{"id":20,"method":"getindexinfo","params":[]}"#,
-                )
-                .await;
-                if idx["result"]["scripthashindex"]["synced"].as_bool() == Some(true)
-                    && idx["result"]["scripthashindex"]["best_block_height"].as_u64() == Some(2)
-                {
+                let body = http_get_body(health, "/metrics").await;
+                let at_tip = body.lines().any(|l| l == "rbitcoin_blocks 2")
+                    && body
+                        .lines()
+                        .any(|l| l == "rbitcoin_scripthash_lag_blocks 0");
+                if at_tip {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "scripthashindex never synced to height 2: {idx}"
+                    "scripthash index never caught height 2: {body}"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
