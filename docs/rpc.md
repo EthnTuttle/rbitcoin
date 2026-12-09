@@ -49,6 +49,61 @@ client refuses to start below a newer floor. Bark's captaind requires
 `310000` because Core 31 added the `getmempoolentry` chunk fields, which
 this node already returns.
 
+### Opt-in named compat profile `bark-v31` (regtest only)
+
+`--rpc-compat-profile bark-v31` (conf `rpc_compat_profile=bark-v31`) is an
+opt-in, **named** RPC compatibility claim for version-gated lab clients (the
+ark/bark server at `c419159` requires `getnetworkinfo.version >= 310000`).
+Valid only on regtest: any other network fails config validation before the
+datadir or store opens. `bark-v31` is the only accepted value; there is no
+free-form profile version and no env form. The CLI flag and conf key are the
+only selectors (`RBITCOIN_RPC_COMPAT_PROFILE` is inert).
+
+While the profile is on:
+
+- `getnetworkinfo.version` reports **310000** through the stock
+  `--rpc-client-version` field. A different explicit `--rpc-client-version`
+  is a startup conflict. Every other `getnetworkinfo` field is unchanged;
+  `subversion` keeps the real `/rbitcoin:<semver>/` identity (plus any
+  `--ua-comment`) and `protocolversion` stays 70016.
+- `getnetworkinfo` appends
+  `{"profile":"bark-v31","claimed_version":310000,"package_dialect":"core-is-child-with-parents"}`.
+- `submitpackage` uses Core `IsChildWithParents`, the same dialect
+  `RBITCOIN_RPC_PACKAGE_DIALECT=1` selects. An explicitly-off
+  `RBITCOIN_RPC_PACKAGE_DIALECT=0` together with the profile is a startup
+  config error, never a silent resolution.
+- Startup logs
+  `rpc_compat_profile=bark-v31 claimed_version=310000 software=rbitcoin software_version=<real>`.
+
+The claim is deliberately narrow: read-only RPC surface shape for probed
+clients, not "is Bitcoin Core v31". Funded broadcast/mempool behavior stays
+unproven by read-only probes. Default is **off**: `version` stays 190000 and
+no `rbitcoin_compat` key appears.
+
+### Effective consensus identity (`getblockchaininfo.consensus`)
+
+`getblockchaininfo.consensus` reports the resolved validation parameters:
+`network`, `consensus_profile_id`, `profile_fingerprint`,
+`initial_target_bits`, `pow_limit_bits`/`pow_limit_target`,
+`retarget_floor_bits`/`retarget_floor_target`, spacing, timespan, adjustment
+interval, retarget flags, `regtest_pow_bits_overlay`, subsidy and maturity,
+and buried activation heights. A harness must compare the field values, not
+just the id or fingerprint.
+
+`consensus_profile_id` is `rbitcoin-consensus/1/<network>/<variant>`, where
+regtest variants are `fixed` or `retarget` and other networks use `chain`.
+`profile_fingerprint` is lowercase SHA-256 over the typed v1 preimage from
+the resolved parameters; RPC runtime fields (including `bark-v31`) do not
+affect it. v0.10-only fields are appended only when active, so a fixed
+regtest profile remains comparable with the original schema.
+
+On native `--regtest-block-time` / `--regtest-retarget-interval` profiles the
+first period starts at the retarget ceiling. `initial_target_bits` and the
+effective `regtest_pow_bits_overlay` report that start value even when
+`--regtest-pow-bits` was not given; `retarget_floor_bits` is the easiest
+target the native retarget can reach (the ceiling).
+
+## Operator knobs
 ## Operator knobs
 
 | Knob | Default | Meaning |
@@ -63,6 +118,7 @@ this node already returns.
 | `--block-filter-index` | **off** | BIP158 basic. IBD seals them when the flag is on from the start. A later enable still materializes after catch-up. `NODE_COMPACT_FILTERS` is advertised once filters first reach the tip (`getnetworkinfo` lists `COMPACT_FILTERS`), then for the life of the process. `getblockfilter` serves a sealed height, one block whose parent filter is already sealed, and a stale branch back to that sealed fork point. An unsealed best-chain gap is refused. `/rest/blockfilter/` and P2P still serve only heights the watermark covers. Independent of `--sh-index` |
 | `--rpc-work-queue N` | **16** | In-flight HTTP RPC (Core `-rpcworkqueue`). One POST is one slot (a JSON-RPC array is still one slot). Full permit is HTTP **503** `Work queue depth exceeded`. **0** is the default queue of 16. The call holds that slot while it waits for a `--store-read-budget` permit. A call that does not read the store, including `getblockcount`, does not take that permit. `waitforblock`, `waitforblockheight`, `waitfornewblock`, and a `getblocktemplate` long-poll (a non-null `longpollid` in template mode; proposal mode does not wait) do not hold the work-queue slot or the disk permit while they wait. A `getblocktemplate` with no `longpollid` keeps the slot and takes it before any store read. The template build reads the tip with no disk permit, takes one permit, and reads the tip again without waiting on connect. It keeps that permit for the header reads only when both reads match, then drops it before transaction selection, so a block connect does not pin that permit and a store read can run during selection. After a long-poll, the next call in that POST waits for a work-queue slot. A POST that has not run a call is still HTTP 503, including a long-poll, and that 503 is before the tip poll. `--store-read-budget N` (`store_read_budget=`) overrides `--datadir-hdd`. Omitted or `0` is 1 on `--datadir-hdd`, otherwise one less than the core count, minimum 1 |
 | `--rpc-client-version N` / conf `rpc_client_version=` | **190000** | Integer `getnetworkinfo.version` reports (`1`–`1000000`). Adds no RPC and changes no other field. Bark captaind needs `310000`. NixOS `services.rbitcoin.rpc.clientVersion`. See [getnetworkinfo.version](#getnetworkinfoversion). |
+| `--rpc-compat-profile bark-v31` / conf `rpc_compat_profile=` | **off** | Regtest-only named RPC compat claim: reports 310000 through the stock client-version field, appends `rbitcoin_compat`, and selects the Core `IsChildWithParents` `submitpackage` dialect. Only value `bark-v31`; no env form; a conflicting client version or `RBITCOIN_RPC_PACKAGE_DIALECT=0` refuses startup. See [Opt-in named compat profile](#opt-in-named-compat-profile-bark-v31-regtest-only). |
 | `--rest` / conf `rest=` | **off** | Unauthenticated `/rest/` on the RPC listener. Own queue, same depth as `--rpc-work-queue`'s default. The body is read before that permit is taken. Built replies not yet written share a 64 MiB budget across all connections; a reply holds its bytes until it is written or its connection closes, and one larger than 64 MiB takes the whole budget. While the budget is spent, a new request is HTTP **503** `Work queue depth exceeded` before anything is built. A built reply whose bytes are not free waits up to 30 s for them, ahead of later requests, and holds its queue slot meanwhile; then it is that 503. Core has no such budget. Without the flag those paths are 404. |
 
 TLS is external (reverse proxy). Unix socket needs no HTTP header. TCP is

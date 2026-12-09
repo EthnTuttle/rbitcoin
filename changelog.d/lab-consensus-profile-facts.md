@@ -1,0 +1,3 @@
+Added
+
+- **`getblockchaininfo.consensus` exposes effective consensus facts.** The versioned `consensus_profile_id`, deterministic `profile_fingerprint`, `initial_target_bits`, and exact decimal-string `subsidy_initial_sats` are derived from the resolved `ChainHub.params`. The object also names the schedule, exact pow limit and retarget floor, retarget flags, effective regtest overlay, subsidy/maturity and buried activation heights. Fixed regtest keeps the v1 fingerprint encoding for fields the original schema covered; active v0.10 fields (BIP54, Testnet5, native regtest retarget ceiling/floor) extend it. The native v0.10.2 `--regtest-block-time` / `--regtest-retarget-interval` machinery replaces the retired custom `--retarget-regtest` profile for lab retarget runs.

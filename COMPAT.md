@@ -180,6 +180,18 @@ this session did not ask for the block. Neither case is misbehavior.
 Per-method notes, auth, and the shindex matrix live in
 **[`docs/rpc.md`](./docs/rpc.md)**. Group status (intentional scope):
 
+`getnetworkinfo.version` defaults to the Core 0.19 client integer
+**190000**. Regtest only, the opt-in named profile
+`--rpc-compat-profile bark-v31` (see [`docs/rpc.md`](./docs/rpc.md))
+reports **310000** through the stock `--rpc-client-version` field as an
+explicit, machine-readable claim (`rbitcoin_compat` object + startup log)
+while `subversion` keeps the real rbitcoin identity, and selects Core's
+`IsChildWithParents` `submitpackage` dialect. That is a read-only-surface
+claim for probed lab clients, not Core v31 parity: funded behavior stays
+unproven by read-only probes and known mismatches stay mismatched. Default
+off; no env form. `getblockchaininfo.consensus` separately reports the
+effective consensus parameters; it is not a Bitcoin Core field.
+
 | Method group | Status |
 |--------------|--------|
 | Control (`help`, `uptime`, `stop`, `getrpcinfo`, `echo`) | done (`syncwithvalidationinterfacequeue` omitted; functional proxy no-op for Core `sync_mempools`) |
