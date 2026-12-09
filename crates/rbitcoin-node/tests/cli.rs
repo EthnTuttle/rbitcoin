@@ -617,6 +617,165 @@ fn operator_conf_and_argv() {
     }
 }
 
+/// `--rpc-compat-profile` accepts exactly `bark-v31`, defaults off, claims
+/// 310000 through the stock client-version field, turns on the Core package
+/// dialect, and is regtest-only. CLI and conf are the only selectors: there
+/// is deliberately no `RBITCOIN_RPC_COMPAT_PROFILE` env knob. An
+/// explicitly-off package dialect or a different explicit client version
+/// contradicts the profile and fails before the node starts.
+#[test]
+fn rpc_compat_profile_is_bark_v31_regtest_cli_only() {
+    use rbitcoin_rpc::methods::RpcCompatProfile;
+    let ready = |args: &[&str], env: &NodeEnv| operator_config_from_args(args, env);
+
+    match ready(
+        &["rbitcoin-node", "--network", "regtest"],
+        &NodeEnv::default(),
+    ) {
+        Ok(OperatorArgs::Ready { config, .. }) => {
+            assert_eq!(config.rpc.compat_profile, None);
+            assert_eq!(config.rpc.client_version, 190_000);
+            assert!(!config.rpc.package_dialect);
+        }
+        other => panic!("default off: expected assembled config, got {other:?}"),
+    }
+    for args in [
+        vec![
+            "rbitcoin-node",
+            "--network",
+            "regtest",
+            "--rpc-compat-profile",
+            "bark-v31",
+        ],
+        vec![
+            "rbitcoin-node",
+            "--network",
+            "regtest",
+            "--rpc-compat-profile=bark-v31",
+        ],
+        vec![
+            "rbitcoin-node",
+            "--network",
+            "regtest",
+            "--rpc-client-version=310000",
+            "--rpc-compat-profile=bark-v31",
+        ],
+    ] {
+        match ready(&args, &NodeEnv::default()) {
+            Ok(OperatorArgs::Ready { config, .. }) => {
+                assert_eq!(config.rpc.compat_profile, Some(RpcCompatProfile::BarkV31));
+                assert_eq!(config.rpc.client_version, 310_000);
+                assert!(config.rpc.package_dialect);
+            }
+            other => panic!(
+                "{}: expected assembled config, got {other:?}",
+                args.join(" ")
+            ),
+        }
+    }
+    for bad in ["core-v31", "bark-v32", "310000", ""] {
+        let got = ready(
+            &[
+                "rbitcoin-node",
+                "--network",
+                "regtest",
+                "--rpc-compat-profile",
+                bad,
+            ],
+            &NodeEnv::default(),
+        );
+        assert_exit(got.unwrap_err(), ExitCode::from(2));
+    }
+    match ready(
+        &[
+            "rbitcoin-node",
+            "--network",
+            "signet",
+            "--rpc-compat-profile",
+            "bark-v31",
+        ],
+        &NodeEnv::default(),
+    ) {
+        Ok(OperatorArgs::Ready { config, .. }) => {
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("regtest"), "regtest-only: {err}");
+        }
+        other => panic!("expected assembled config, got {other:?}"),
+    }
+    // The conf key `rpc_compat_profile=bark-v31` is the same reviewed
+    // selector as the CLI flag.
+    {
+        let dir = tmp_datadir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("profile.conf");
+        std::fs::write(&conf, "regtest\nrpc_compat_profile=bark-v31\n").unwrap();
+        let cfg = ready_config(["rbitcoin-node", "--conf", conf.to_str().unwrap()]);
+        assert_eq!(cfg.rpc.compat_profile, Some(RpcCompatProfile::BarkV31));
+        assert_eq!(cfg.rpc.client_version, 310_000);
+        assert!(cfg.rpc.package_dialect);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // Explicit contradictions fail closed at startup.
+    let env = env_of(&[("RBITCOIN_RPC_PACKAGE_DIALECT", "0")]).unwrap();
+    let got = ready(
+        &[
+            "rbitcoin-node",
+            "--network",
+            "regtest",
+            "--rpc-compat-profile",
+            "bark-v31",
+        ],
+        &env,
+    );
+    assert_exit(got.unwrap_err(), ExitCode::from(2));
+    let got = ready(
+        &[
+            "rbitcoin-node",
+            "--network",
+            "regtest",
+            "--rpc-client-version=300000",
+            "--rpc-compat-profile",
+            "bark-v31",
+        ],
+        &NodeEnv::default(),
+    );
+    assert_exit(got.unwrap_err(), ExitCode::from(2));
+
+    let mut config = NodeConfig::default();
+    config.network = Network::Regtest;
+    config.rpc.compat_profile = Some(RpcCompatProfile::BarkV31);
+    let err = config
+        .resolve_rpc_env(&env_of(&[("RBITCOIN_RPC_PACKAGE_DIALECT", "0")]).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("RBITCOIN_RPC_PACKAGE_DIALECT") && err.contains("bark-v31"),
+        "conflict message names the knob and the profile: {err}"
+    );
+}
+
+/// `RBITCOIN_RPC_COMPAT_PROFILE` is not a knob: the profile is CLI/conf
+/// only, and an unrecognized `RBITCOIN_*` name is ignored, so the env var
+/// can neither activate nor mis-configure the claim.
+#[test]
+fn rpc_compat_profile_env_is_not_a_knob() {
+    let env = env_of(&[("RBITCOIN_RPC_COMPAT_PROFILE", "bark-v31")]).unwrap();
+    match operator_config_from_args(["rbitcoin-node", "--network", "regtest"], &env) {
+        Ok(OperatorArgs::Ready { config, .. }) => {
+            assert_eq!(config.rpc.compat_profile, None, "env must not activate");
+            assert!(!config.rpc.package_dialect);
+        }
+        other => panic!("expected assembled config, got {other:?}"),
+    }
+    let env = env_of(&[("RBITCOIN_RPC_COMPAT_PROFILE", "bark-v32")]).unwrap();
+    match operator_config_from_args(["rbitcoin-node", "--network", "regtest"], &env) {
+        Ok(OperatorArgs::Ready { config, .. }) => {
+            assert_eq!(config.rpc.compat_profile, None);
+        }
+        other => panic!("expected assembled config, got {other:?}"),
+    }
+}
+
 #[test]
 fn esplora_max_inflight_cli_conf_and_bounds() {
     assert_eq!(
@@ -1200,16 +1359,17 @@ fn block_queue_env_sets_the_assign_stop() {
     assert_eq!(stop(&[(GB, "")]), BQ_ASSIGN_STOP_BYTES);
 }
 
-/// `RBITCOIN_TEST_DROP_STORE`, `RBITCOIN_SH_FORCE_REBUILD`,
-/// `RBITCOIN_RPC_PACKAGE_DIALECT`, and `RBITCOIN_RPC_WAIT_TIP_IDLE` are on for
-/// `1` or `true` and off for `0`, `false`, or empty (`true`/`false` in any
-/// case). All but the first reach `NodeConfig`.
+/// `RBITCOIN_TEST_DROP_STORE`, `RBITCOIN_SH_FORCE_REBUILD`, and
+/// `RBITCOIN_RPC_WAIT_TIP_IDLE` are on for `1` or `true` and off for `0`,
+/// `false`, or empty (`true`/`false` in any case).
+/// `RBITCOIN_RPC_PACKAGE_DIALECT` is tri-state (`None` unset, `Some(false)`
+/// explicitly off) because the compat profile must tell an explicitly-off
+/// dialect from an unset one. All but the first reach `NodeConfig`.
 #[test]
 fn env_flags_take_one_true_zero_or_false() {
-    const KEYS: [&str; 4] = [
+    const KEYS: [&str; 3] = [
         "RBITCOIN_TEST_DROP_STORE",
         "RBITCOIN_SH_FORCE_REBUILD",
-        "RBITCOIN_RPC_PACKAGE_DIALECT",
         "RBITCOIN_RPC_WAIT_TIP_IDLE",
     ];
     let flags = |key: &str, val: &str| {
@@ -1217,22 +1377,46 @@ fn env_flags_take_one_true_zero_or_false() {
         [
             env.test_drop_store,
             env.sh_force_rebuild,
-            env.rpc_package_dialect,
             env.rpc_wait_tip_idle,
         ]
     };
     for on in ["1", "true", "TRUE", "True"] {
         for (i, key) in KEYS.iter().enumerate() {
-            let mut want = [false; 4];
+            let mut want = [false; 3];
             want[i] = true;
             assert_eq!(flags(key, on), want, "{key}={on:?}");
         }
     }
     for off in ["", "0", "false", "FALSE"] {
         for key in KEYS {
-            assert_eq!(flags(key, off), [false; 4], "{key}={off:?}");
+            assert_eq!(flags(key, off), [false; 3], "{key}={off:?}");
         }
     }
+    for on in ["1", "true", "TRUE"] {
+        assert_eq!(
+            env_of(&[("RBITCOIN_RPC_PACKAGE_DIALECT", on)])
+                .unwrap()
+                .rpc_package_dialect,
+            Some(true),
+            "RBITCOIN_RPC_PACKAGE_DIALECT={on:?}"
+        );
+    }
+    for off in ["0", "false", "FALSE"] {
+        assert_eq!(
+            env_of(&[("RBITCOIN_RPC_PACKAGE_DIALECT", off)])
+                .unwrap()
+                .rpc_package_dialect,
+            Some(false),
+            "RBITCOIN_RPC_PACKAGE_DIALECT={off:?}"
+        );
+    }
+    assert_eq!(
+        env_of(&[("RBITCOIN_RPC_PACKAGE_DIALECT", "")])
+            .unwrap()
+            .rpc_package_dialect,
+        None,
+        "an empty value is unset"
+    );
     assert_eq!(env_of(&[]).unwrap(), NodeEnv::default());
 
     let env = env_of(&[

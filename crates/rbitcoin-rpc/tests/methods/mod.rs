@@ -59,6 +59,7 @@ fn open_ctx(dir: &TempDir) -> RpcContext {
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
     }
 }
 
@@ -1122,6 +1123,40 @@ fn getnetworkinfo_version_follows_client_version() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--rpc-compat-profile bark-v31` is an explicit RPC compatibility claim:
+/// `getnetworkinfo.version` reports the claimed 310000 (the bark server
+/// floor), `subversion` keeps the real rbitcoin identity, every other field
+/// is unchanged, and the response carries the `rbitcoin_compat` object
+/// naming the profile, the claim, and the Core package dialect the profile
+/// selected. Default off reports 190000 and no compat object.
+#[test]
+fn getnetworkinfo_compat_profile_reports_claim_not_identity() {
+    use rbitcoin_rpc::methods::RpcCompatProfile;
+    let (mut ctx, dir) = ctx_empty();
+    let plain = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
+    assert_eq!(plain["version"].as_u64(), Some(190_000), "{plain}");
+    assert!(plain.get("rbitcoin_compat").is_none(), "{plain}");
+
+    ctx.compat_profile = Some(RpcCompatProfile::BarkV31);
+    let claimed = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
+    assert_eq!(claimed["version"].as_u64(), Some(310_000), "{claimed}");
+    assert_eq!(claimed["subversion"], plain["subversion"]);
+    assert_eq!(
+        claimed["rbitcoin_compat"],
+        json!({
+            "profile": "bark-v31",
+            "claimed_version": 310_000,
+            "package_dialect": "core-is-child-with-parents",
+        })
+    );
+    for (key, val) in plain.as_object().unwrap() {
+        if key != "version" {
+            assert_eq!(&claimed[key], val, "profile must not change {key}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn getnetworkinfo_localrelay_follows_mempool_relay() {
     // `p2p_blocksonly.py`: `-blocksonly` leaves relay off → localrelay false.
@@ -1560,6 +1595,7 @@ fn all_methods_callable_empty_or_error() {
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
     };
     let mem2 = dispatch(&ctx2, "getmempoolinfo", vec![]).unwrap();
     assert_eq!(mem2["loaded"], true);
@@ -2045,6 +2081,7 @@ fn regtest_ctx(
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
     };
     (ctx, dir, hub)
 }
@@ -9535,6 +9572,7 @@ fn ctx_shared(src: &RpcContext) -> RpcContext {
         blocksonly: src.blocksonly,
         package_dialect: src.package_dialect,
         client_version: src.client_version,
+        compat_profile: src.compat_profile,
     }
 }
 

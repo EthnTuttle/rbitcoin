@@ -22,6 +22,7 @@ fn rpc_ctx(hub: &std::sync::Arc<rbitcoin_net::ChainHub>) -> rbitcoin_rpc::method
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
         active: Default::default(),
     }
 }

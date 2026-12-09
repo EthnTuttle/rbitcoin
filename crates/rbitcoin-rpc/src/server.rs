@@ -198,6 +198,8 @@ pub struct RpcConfig {
     pub package_dialect: bool,
     /// See [`crate::methods::RpcContext::client_version`].
     pub client_version: u64,
+    /// See [`crate::methods::RpcContext::compat_profile`].
+    pub compat_profile: Option<crate::methods::RpcCompatProfile>,
 }
 
 /// Live RPC server handle.
@@ -354,6 +356,7 @@ pub async fn run_rpc(
         blocksonly: config.blocksonly,
         package_dialect: config.package_dialect,
         client_version: config.client_version,
+        compat_profile: config.compat_profile,
     });
 
     let n = work_queue_permits(config.work_queue);

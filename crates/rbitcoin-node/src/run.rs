@@ -277,6 +277,7 @@ pub async fn start_rpc_listener(
         blocksonly: config.mempool.blocksonly,
         package_dialect: config.rpc.package_dialect,
         client_version: config.rpc.client_version,
+        compat_profile: config.rpc.compat_profile,
     };
     let op_true_signet = config.network == Network::Signet
         && config
@@ -309,6 +310,14 @@ pub async fn start_rpc_listener(
         h.socket_path,
         h.token_path.display()
     );
+    if let Some(profile) = config.rpc.compat_profile {
+        info!(
+            "rpc_compat_profile={} claimed_version={} software=rbitcoin software_version={}",
+            profile.name(),
+            profile.claimed_version(),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
     if let Some(addr) = h.local_addr {
         publish_listener_addr(config.datadir.path(), "rpc", addr);
     }
@@ -3264,6 +3273,7 @@ pub async fn start_esplora_if_ready(
                 blocksonly,
                 package_dialect: false,
                 client_version: rbitcoin_rpc::methods::RPC_COMPAT_VERSION,
+                compat_profile: None,
             };
             gbt_template(&ctx).map_err(|v| {
                 v.get("message")

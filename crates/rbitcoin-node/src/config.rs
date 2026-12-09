@@ -304,14 +304,18 @@ pub struct RpcOpts {
     pub work_queue: Option<usize>,
     /// Core REST on the RPC listener. Off unless `--rest` / `rest=`.
     pub rest: bool,
-    /// `submitpackage` uses Core `IsChildWithParents`. Set only from
-    /// [`NodeEnv::rpc_package_dialect`].
+    /// `submitpackage` uses Core `IsChildWithParents`. Set by
+    /// [`NodeConfig::resolve_rpc_env`] from the profile or the env knob.
     pub package_dialect: bool,
     /// RPC tip waits drain the tip-accept lane. Set only from
     /// [`NodeEnv::rpc_wait_tip_idle`].
     pub wait_tip_idle: bool,
     /// `getnetworkinfo.version`. Default 190000. Bark captaind needs 310000.
     pub client_version: u64,
+    /// `--rpc-compat-profile` (conf `rpc_compat_profile=`). The one policy
+    /// path [`NodeConfig::resolve_rpc_env`] couples this to `package_dialect`
+    /// and the effective client version.
+    pub compat_profile: Option<rbitcoin_rpc::methods::RpcCompatProfile>,
 }
 
 impl Default for RpcOpts {
@@ -329,6 +333,7 @@ impl Default for RpcOpts {
             package_dialect: false,
             wait_tip_idle: false,
             client_version: rbitcoin_rpc::methods::RPC_COMPAT_VERSION,
+            compat_profile: None,
         }
     }
 }
@@ -355,9 +360,10 @@ pub struct NodeEnv {
     /// index degraded until a restart wipes it, `Some(true)` or unset lets the
     /// node rebuild it in the background.
     pub sh_auto_rebuild: Option<bool>,
-    /// `RBITCOIN_RPC_PACKAGE_DIALECT` is on: `submitpackage` uses Core
-    /// `IsChildWithParents`.
-    pub rpc_package_dialect: bool,
+    /// `RBITCOIN_RPC_PACKAGE_DIALECT`: `submitpackage` uses Core
+    /// `IsChildWithParents`. `Some(false)` is an explicit off, which a
+    /// `--rpc-compat-profile` that selects a dialect conflicts with.
+    pub rpc_package_dialect: Option<bool>,
     /// `RBITCOIN_RPC_WAIT_TIP_IDLE` is on: `getblockcount`, `getbestblockhash`,
     /// and `wait_height` wait until the tip-accept lane is empty.
     pub rpc_wait_tip_idle: bool,
@@ -384,7 +390,7 @@ impl NodeEnv {
             test_drop_store: env_flag(var("RBITCOIN_TEST_DROP_STORE"))?,
             sh_force_rebuild: env_flag(var("RBITCOIN_SH_FORCE_REBUILD"))?,
             sh_auto_rebuild: env_flag_set(var("RBITCOIN_SH_AUTO_REBUILD"))?,
-            rpc_package_dialect: env_flag(var("RBITCOIN_RPC_PACKAGE_DIALECT"))?,
+            rpc_package_dialect: env_flag_set(var("RBITCOIN_RPC_PACKAGE_DIALECT"))?,
             rpc_wait_tip_idle: env_flag(var("RBITCOIN_RPC_WAIT_TIP_IDLE"))?,
         })
     }
@@ -899,6 +905,51 @@ impl NodeConfig {
         Ok(params)
     }
 
+    /// The one policy path that resolves the RPC compat profile, the stock
+    /// `--rpc-client-version`, and the package dialect into [`RpcOpts`].
+    /// Called once from [`crate::finish_operator_config`] after CLI/conf/env
+    /// are all in, so a conflict fails closed at startup instead of silently
+    /// resolving later.
+    ///
+    /// - The profile is CLI/conf only (`--rpc-compat-profile` /
+    ///   `rpc_compat_profile=`); there is deliberately no
+    ///   `RBITCOIN_RPC_COMPAT_PROFILE` env knob.
+    /// - The profile claims 310000 through the stock client-version field, so
+    ///   `--rpc-client-version` must be absent/default or agree.
+    /// - A profile selects its own package dialect (its whole point), so
+    ///   `RBITCOIN_RPC_PACKAGE_DIALECT=0` (explicit off) plus a profile is a
+    ///   config error.
+    /// - An unset or on dialect env just ORs in, preserving the existing
+    ///   behavior for the dialect alone.
+    pub fn resolve_rpc_env(&mut self, env: &NodeEnv) -> Result<(), NodeError> {
+        if let Some(profile) = self.rpc.compat_profile {
+            if env.rpc_package_dialect == Some(false) {
+                return Err(NodeError::Config(format!(
+                    "rpc-compat-profile {} selects package dialect {}, but \
+                     RBITCOIN_RPC_PACKAGE_DIALECT is explicitly off",
+                    profile.name(),
+                    profile.package_dialect()
+                )));
+            }
+            if self.rpc.client_version != rbitcoin_rpc::methods::RPC_COMPAT_VERSION
+                && self.rpc.client_version != profile.claimed_version()
+            {
+                return Err(NodeError::Config(format!(
+                    "rpc-compat-profile {} claims version {}, but \
+                     --rpc-client-version is {}",
+                    profile.name(),
+                    profile.claimed_version(),
+                    self.rpc.client_version
+                )));
+            }
+            self.rpc.client_version = profile.claimed_version();
+            self.rpc.package_dialect = true;
+        } else if env.rpc_package_dialect == Some(true) {
+            self.rpc.package_dialect = true;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), NodeError> {
         if self
             .mempool
@@ -931,6 +982,14 @@ impl NodeConfig {
             return Err(NodeError::Config(
                 "signet-challenge and signet-block-time require network=signet".into(),
             ));
+        }
+        if let Some(profile) = self.rpc.compat_profile {
+            if self.network != Network::Regtest {
+                return Err(NodeError::Config(format!(
+                    "--rpc-compat-profile {} requires network=regtest",
+                    profile.name()
+                )));
+            }
         }
         if self.signet_block_time.is_some() && self.signet_challenge.is_none() {
             return Err(NodeError::Config(
@@ -2076,6 +2135,12 @@ impl NodeConfig {
             "rpc_client_version" => {
                 self.rpc.client_version = rbitcoin_rpc::methods::parse_rpc_client_version(val)
                     .map_err(NodeError::Config)?;
+            }
+            "rpc_compat_profile" => {
+                self.rpc.compat_profile = Some(
+                    rbitcoin_rpc::methods::RpcCompatProfile::parse(val)
+                        .map_err(|e| NodeError::Config(format!("conf rpc_compat_profile: {e}")))?,
+                );
             }
             "max_run_secs" => {
                 self.max_run_secs = Some(

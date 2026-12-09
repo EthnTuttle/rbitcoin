@@ -19,7 +19,7 @@ pub use chain::{tip_hash_height, wait_timeout_ms};
 /// Cap for `waitfor*` and `getblocktemplate` long-poll. Not a knob.
 pub const RPC_WAIT_TIMEOUT_MS: u64 = 120_000;
 pub use mine::gbt_template;
-pub use net::{parse_rpc_client_version, RPC_COMPAT_VERSION};
+pub use net::{parse_rpc_client_version, RpcCompatProfile, RPC_COMPAT_VERSION};
 
 /// HTTP methods whose connect runs on `tip-accept` and must be awaited on the
 /// request task. They run only through [`dispatch_tip_connect`].
@@ -294,6 +294,10 @@ pub struct RpcContext {
     pub package_dialect: bool,
     /// `getnetworkinfo.version`. Default [`RPC_COMPAT_VERSION`].
     pub client_version: u64,
+    /// RPC compat profile (`--rpc-compat-profile bark-v31`). When set,
+    /// `getnetworkinfo` reports the profile's claimed version instead of
+    /// [`RPC_COMPAT_VERSION`] and appends an `rbitcoin_compat` object.
+    pub compat_profile: Option<RpcCompatProfile>,
     /// In-flight RPC methods for `getrpcinfo.active_commands`.
     pub active: Arc<std::sync::Mutex<RpcActive>>,
 }

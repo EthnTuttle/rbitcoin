@@ -45,6 +45,7 @@ fn regtest_rpc(dir: &std::path::Path) -> RpcConfig {
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
     }
 }
 
@@ -2879,6 +2880,7 @@ fn gbt_prev_ctx() -> (
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
     });
     (ctx, dir, mp)
 }
@@ -3757,6 +3759,7 @@ fn http_wait_ctx_on(
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
+        compat_profile: None,
     });
     (ctx, dir)
 }
