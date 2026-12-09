@@ -8070,6 +8070,125 @@ fn template_and_generate_hold_the_period_time_floors() {
 /// Core `getmininginfo` (bitcoin/bitcoin#36081): `bestblockhash` names the
 /// tip that `blocks` and `bits` describe, and `next` is the work the next
 /// block must meet. Period 4 with one-second blocks: block 4 retargets harder.
+/// `getblockchaininfo` names the effective fixed-regtest profile (schedule,
+/// floors, retarget flags, initialization, subsidy, buried activations) so a
+/// harness can fingerprint the chain it is talking to.
+#[test]
+fn getblockchaininfo_names_the_effective_consensus_profile() {
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.apply_regtest_pow_bits(0x200f_ffff).unwrap();
+    let (ctx, dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let info = dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
+    let c = &info["consensus"];
+    assert_eq!(c["network"], "regtest", "{info}");
+    assert_eq!(
+        c["consensus_profile_id"], "rbitcoin-consensus/1/regtest/fixed",
+        "{info}"
+    );
+    assert_eq!(c["initial_target_bits"], "200fffff", "{info}");
+    assert_eq!(c["regtest_pow_bits_overlay"], "200fffff", "{info}");
+    assert_eq!(c["pow_limit_bits"], "207fffff", "{info}");
+    assert_eq!(c["retarget_floor_bits"], "207fffff", "{info}");
+    assert_eq!(c["no_pow_retargeting"], true, "{info}");
+    assert_eq!(c["allow_min_difficulty_blocks"], true, "{info}");
+    assert_eq!(c["enforce_bip94"], false, "{info}");
+    assert_eq!(c["subsidy_initial_sats"], "5000000000", "{info}");
+    assert_eq!(c["subsidy_halving_interval"], 150, "{info}");
+    assert_eq!(c["coinbase_maturity"], 100, "{info}");
+    let fingerprint = c["profile_fingerprint"]
+        .as_str()
+        .expect("consensus fingerprint");
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_eq!(
+        c["genesis_hash"],
+        dispatch(&ctx, "getblockhash", vec![json!(0)]).unwrap(),
+        "{info}"
+    );
+    let heights = &c["activation_heights"];
+    assert_eq!(heights["bip34"], 1, "{info}");
+    assert_eq!(heights["bip66"], 1, "{info}");
+    assert_eq!(heights["bip65"], 1, "{info}");
+    assert_eq!(heights["csv"], 1, "{info}");
+    assert_eq!(heights["segwit"], 0, "{info}");
+    assert_eq!(heights["taproot"], 0, "{info}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stock v0.10.2 `--regtest-block-time` / `--regtest-retarget-interval`
+/// machinery has its own ceiling/start values; the facts object describes
+/// them instead of the retired custom `--retarget-regtest` profile.
+#[test]
+fn getblockchaininfo_tracks_native_regtest_retarget() {
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.apply_regtest_retarget(10, 24).unwrap();
+    let retarget = params.regtest_retarget.unwrap();
+    let ceiling = format!("{:08x}", retarget.ceiling.to_compact_lossy().to_consensus());
+    let (ctx, dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let info = dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
+    let c = &info["consensus"];
+    assert_eq!(
+        c["consensus_profile_id"], "rbitcoin-consensus/1/regtest/retarget",
+        "{info}"
+    );
+    assert_eq!(c["pow_target_spacing"], 10, "{info}");
+    assert_eq!(c["pow_target_timespan"], 240, "{info}");
+    assert_eq!(c["difficulty_adjustment_interval"], 24, "{info}");
+    assert_eq!(c["no_pow_retargeting"], false, "{info}");
+    assert_eq!(c["allow_min_difficulty_blocks"], false, "{info}");
+    // No --regtest-pow-bits: the native ceiling is the effective first-period
+    // start/overlay, and the easiest target the retarget may reach.
+    assert_eq!(c["initial_target_bits"], ceiling, "{info}");
+    assert_eq!(c["regtest_pow_bits_overlay"], ceiling, "{info}");
+    assert_eq!(c["retarget_floor_bits"], ceiling, "{info}");
+    let fingerprint = c["profile_fingerprint"].as_str().unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fingerprint is stable for the same effective parameters and changes
+/// when a consensus parameter changes; RPC runtime fields do not affect it.
+#[test]
+fn getblockchaininfo_fingerprint_binds_consensus_not_rpc_runtime() {
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.apply_regtest_pow_bits(0x200f_ffff).unwrap();
+    let (mut ctx, _dir, _hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
+    let info = dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
+    let c = &info["consensus"];
+    assert_eq!(c["initial_target_bits"], "200fffff");
+    assert_eq!(info["bits"], "207fffff", "initial overlay is not tip bits");
+
+    ctx.compat_profile = Some(rbitcoin_rpc::methods::RpcCompatProfile::BarkV31);
+    ctx.package_dialect = true;
+    ctx.logpath = "/different/owned/log".into();
+    ctx.start = Instant::now() - Duration::from_secs(4321);
+    ctx.connections.store(19, Ordering::Relaxed);
+    assert_eq!(
+        dispatch(&ctx, "getnetworkinfo", vec![]).unwrap()["version"],
+        310000
+    );
+    assert_eq!(
+        dispatch(&ctx, "getblockchaininfo", vec![]).unwrap()["consensus"],
+        *c
+    );
+    let (other, _other_dir, _other_hub) = ctx_regtest_hub_on(params.clone(), 100_000_000);
+    assert_eq!(
+        dispatch(&other, "getblockchaininfo", vec![]).unwrap()["consensus"],
+        *c
+    );
+
+    params.apply_regtest_pow_bits(0x2007_ffff).unwrap();
+    let (harder, _harder_dir, _harder_hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let changed = dispatch(&harder, "getblockchaininfo", vec![]).unwrap();
+    assert_eq!(changed["consensus"]["initial_target_bits"], "2007ffff");
+    assert_ne!(
+        changed["consensus"]["profile_fingerprint"],
+        c["profile_fingerprint"]
+    );
+}
+
 #[test]
 fn getmininginfo_names_the_tip_and_the_next_block_work() {
     let mut params = rbitcoin_consensus::ChainParams::regtest();

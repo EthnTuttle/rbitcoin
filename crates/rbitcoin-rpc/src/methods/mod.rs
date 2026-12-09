@@ -1012,9 +1012,11 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "getblockchaininfo\nReturns tip height, chain name, and IBD flag.\n\
          initialblockdownload is relay-inhibited after densify (min-chain-work +\n\
          max-tip-age), not still catching up. chainwork is summed header work\n\
-         (regtest 2/block). size_on_disk is a walk of store file lengths (plus\n\
+         (default regtest 2/block). size_on_disk is a walk of store file lengths (plus\n\
          the cold store when split). verificationprogress is blocks/headers (1.0 when\n\
-         headers is 0).",
+         headers is 0). consensus is the effective profile (schedule, floors,\n\
+         retarget flags, regtest_pow_bits_overlay, activation heights) so a\n\
+         harness can fingerprint the chain; not a Bitcoin Core field.",
     ),
     (
         "getblockstats",
